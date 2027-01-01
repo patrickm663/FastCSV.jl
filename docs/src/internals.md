@@ -16,4 +16,5 @@ The public C header is maintained at `native/fast_csv.h`:
 - `fast_csv_shape` — inspect `(nrows, ncols)` with quote-aware header counting.
 - `fast_csv_read_f64` — backwards-compatible v0.1 full-matrix `Float64` reader.
 - `fast_csv_read_f64_ex`, `fast_csv_read_f32_ex`, `fast_csv_read_i64_ex` — extended readers accepting optional 0-based `sel_cols` (`n_sel == 0` reads all columns) and `threads`.
-- `fast_csv_write_f64`, `fast_csv_write_f32`, `fast_csv_write_i64` — 64 KiB buffered streaming writers supporting optional `header_line` and `col_major` flag (`0` for row-major callers from C, Python, or Rust).
+- `fast_csv_write_f64`, `fast_csv_write_f32`, `fast_csv_write_i64` — 64 KiB buffered streaming writers with 32-row column-major cache tiling and optional `header_line`.
+- `fast_csv_chunk_open`, `fast_csv_chunk_read_f64`, `fast_csv_chunk_read_f32`, `fast_csv_chunk_read_i64`, `fast_csv_chunk_close` — out-of-core streaming chunk reader API using a heap-allocated `ChunkReader` with pending first-line preservation for headerless files.

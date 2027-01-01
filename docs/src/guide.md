@@ -52,6 +52,22 @@ cols = read_columns("wide.csv"; cols = ["time", "signal"], threads = 2)
 
 Unselected columns are skipped without numeric parsing, so files containing non-numeric columns can still be read cleanly when only numeric columns are selected.
 
+## Out-of-core streaming (`eachchunk`)
+
+For files larger than available RAM, [`eachchunk`](@ref) streams fixed-size column-major batches without mapping or allocating the whole file:
+
+```julia
+total = eachchunk("huge.csv"; chunk_rows = 50_000, cols = [1, 4]) do chunks
+    acc = 0.0
+    for (batch, names) in chunks
+        acc += sum(batch)
+    end
+    acc
+end
+```
+
+The final batch is automatically sliced to the remaining row count. Always prefer the do-block form (or call `close(chunks)`) so the underlying file descriptor is released deterministically.
+
 ## Writing numeric tables
 
 [`write_matrix`](@ref) streams `Float64`, `Float32`, or `Int64` matrices through a 64 KiB native buffer:

@@ -20,6 +20,8 @@ FastCSV
 ```@docs
 read_matrix
 read_columns
+eachchunk
+CSVChunks
 write_matrix
 csv_shape
 ```
@@ -36,4 +38,5 @@ FastCSVError
 library_path
 is_built
 build!
+download_prebuilt!
 ```

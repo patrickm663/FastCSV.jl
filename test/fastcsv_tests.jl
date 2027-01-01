@@ -256,6 +256,71 @@ end
     end
 end
 
+@testitem "Out-of-core eachchunk streaming" begin
+    mktempdir() do dir
+        p = joinpath(dir, "chunks.csv")
+        nrows, ncols = 105, 4
+        open(p, "w") do io
+            println(io, "a,b,c,d")
+            for r in 1:nrows
+                println(io, "$r,$(r * 0.5),$(-r),$(r * 2)")
+                r % 30 == 0 && println(io)
+            end
+        end
+
+        full, full_names = read_matrix(p)
+        batches = Matrix{Float64}[]
+        sizes = Int[]
+        eachchunk(p; chunk_rows=32) do chunks
+            for (batch, names) in chunks
+                @test names == full_names
+                push!(batches, batch)
+                push!(sizes, size(batch, 1))
+            end
+        end
+        @test sizes == [32, 32, 32, 9]
+        @test vcat(batches...) == full
+
+        # Column selection + Int64 + header=false
+        p_nh = joinpath(dir, "chunks_nohdr.csv")
+        write(p_nh, "1,2,3\n4,5,6\n7,8,9\n")
+        ch = eachchunk(p_nh; chunk_rows=2, header=false, T=Int64, cols=[3, 1])
+        parts = Matrix{Int64}[]
+        try
+            for (b, ns) in ch
+                @test ns == ["col3", "col1"]
+                push!(parts, b)
+            end
+        finally
+            close(ch)
+        end
+        @test vcat(parts...) == Int64[3 1; 6 4; 9 7]
+        @test_throws ArgumentError eachchunk(p; chunk_rows=0)
+    end
+end
+
+@testitem "download_prebuilt! checksum verification via local file://" begin
+    using SHA
+    mktempdir() do dir
+        src_dir = joinpath(dir, "release")
+        mkpath(src_dir)
+        asset = FastCSV._prebuilt_asset_name()
+        payload = b"fake-library-bytes-for-checksum-test"
+        write(joinpath(src_dir, asset), payload)
+        digest = bytes2hex(SHA.sha256(payload))
+        write(joinpath(src_dir, "SHA256SUMS.txt"), "$digest  $asset\n")
+
+        dest = joinpath(dir, "out", asset)
+        got = download_prebuilt!(; dest=dest, base_url="file://$src_dir")
+        @test got == dest
+        @test read(dest) == payload
+
+        # Tampered checksum must fail
+        write(joinpath(src_dir, "SHA256SUMS.txt"), repeat("0", 64) * "  $asset\n")
+        @test_throws ErrorException download_prebuilt!(; dest=dest, base_url="file://$src_dir")
+    end
+end
+
 @testitem "Aqua quality checks" begin
     using Aqua
     Aqua.test_all(FastCSV)
