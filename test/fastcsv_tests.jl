@@ -321,6 +321,80 @@ end
     end
 end
 
+@testitem "Mixed tables (read_table, write_table) and T=String" begin
+    mktempdir() do dir
+        p = joinpath(dir, "mixed_tbl.csv")
+        bom = UInt8[0xEF, 0xBB, 0xBF]
+        content = (
+            "id,score,name,tag,empty_col\r\n" *
+            "1,10,\"Alice, Jr.\",\"café\",\r\n" *
+            "2,2.5,\"Bob \"\"B\"\"\",  spaced  ,\r\n" *
+            "3,NA,\"\",日本語,\r\n"
+        )
+        open(p, "w") do io
+            write(io, bom)
+            write(io, content)
+        end
+
+        tbl = read_table(p)
+        @test tbl.id isa Vector{Int64} && tbl.id == [1, 2, 3]
+        @test tbl.score isa Vector{Float64}
+        @test tbl.score[1] == 10.0 && tbl.score[2] == 2.5 && isnan(tbl.score[3])
+        @test tbl.name isa Vector{String}
+        @test tbl.name == ["Alice, Jr.", "Bob \"B\"", ""]
+        @test tbl.tag == ["café", "spaced", "日本語"]
+        @test tbl.empty_col isa Vector{Float64} && all(isnan, tbl.empty_col)
+
+        # Late promotion: Int64 -> String
+        p_promo = joinpath(dir, "promo.csv")
+        write(p_promo, "a,b\n1,100\n2,200\n3,oops\n")
+        tp = read_table(p_promo)
+        @test tp.a == [1, 2, 3]
+        @test tp.b isa Vector{String} && tp.b == ["100", "200", "oops"]
+
+        # Explicit types overrides + column selection + header=false
+        t_str = read_table(p_promo; types=String)
+        @test t_str.a == ["1", "2", "3"]
+        t_dict = read_table(p_promo; cols=["b", "a"], types=Dict("a" => Float32))
+        @test keys(t_dict) == (:b, :a)
+        @test t_dict.a isa Vector{Float32} && t_dict.a == Float32[1.0, 2.0, 3.0]
+
+        p_dup = joinpath(dir, "dup.csv")
+        write(p_dup, "x,x,x\n1,a,2.5\n")
+        td = read_table(p_dup)
+        @test keys(td) == (:x, :x_2, :x_3)
+
+        # read_matrix / read_columns with T=String
+        sm, sn = read_matrix(p_promo; T=String)
+        @test sn == ["a", "b"]
+        @test sm == ["1" "100"; "2" "200"; "3" "oops"]
+        sc = read_columns(p_promo; T=String, cols=["b"])
+        @test sc["b"] == ["100", "200", "oops"]
+
+        # write_table round-trip (NamedTuple + Vector{Pair})
+        out = joinpath(dir, "rt.csv")
+        src_tbl = (
+            id = Int64[10, 20, 30],
+            w = Float32[1.5f0, -2.0f0, 0.25f0],
+            score = Float64[1.0, NaN, Inf],
+            label = ["alpha", "beta, \"two\"", "  keep spaces  "],
+        )
+        @test write_table(out, src_tbl) == out
+        rt = read_table(out; types=Dict("w" => Float32))
+        @test rt.id == src_tbl.id
+        @test rt.w == src_tbl.w
+        @test rt.score[1] == 1.0 && isnan(rt.score[2]) && rt.score[3] == Inf
+        @test rt.label == src_tbl.label
+
+        # Unclosed quote error -> FastCSVError(-4)
+        bad_q = joinpath(dir, "badq.csv")
+        write(bad_q, "a,b\n1,\"unclosed\n")
+        eq = try read_table(bad_q); nothing catch e; e end
+        @test eq isa FastCSVError && eq.code == -4
+        @test_throws ArgumentError write_table(out, (a=[1, 2], b=[1]))
+    end
+end
+
 @testitem "Aqua quality checks" begin
     using Aqua
     Aqua.test_all(FastCSV; stale_deps=(ignore=[:Downloads, :SHA],))

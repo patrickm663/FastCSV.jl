@@ -137,6 +137,39 @@ function main()
             csv_path,
         )
 
+        # Mixed-type table benchmark: 100,000 x 4 (Int64, String, String, Float64)
+        mixed_path = joinpath(dir, "mixed.csv")
+        mixed_out_zig = joinpath(dir, "mixed_zig.csv")
+        mixed_out_csv = joinpath(dir, "mixed_csv.csv")
+        cats = ("north", "south", "east", "west")
+        open(mixed_path, "w") do io
+            println(io, "id,cat,label,val")
+            for r in 1:nrows
+                cat = cats[(r & 3) + 1]
+                lbl = r % 5 == 0 ? "\"item, #$r\"" : "item_$r"
+                val = sin(0.013 * r) * 100.0
+                println(io, r, ',', cat, ',', lbl, ',', val)
+            end
+        end
+        mixed_mib = filesize(mixed_path) / 1024^2
+
+        mt_zig = FastCSV.read_table(mixed_path)
+        mt_cf = CSV.File(mixed_path)
+        @assert mt_zig.id == mt_cf.id
+        @assert mt_zig.cat == String.(mt_cf.cat)
+        @assert mt_zig.label == String.(mt_cf.label)
+        @assert maximum(abs, mt_zig.val .- mt_cf.val) == 0.0
+
+        FastCSV.write_table(mixed_out_zig, mt_zig)
+        CSV.write(mixed_out_csv, mt_zig)
+        mt_rt = FastCSV.read_table(mixed_out_zig)
+        @assert mt_rt.id == mt_zig.id && mt_rt.label == mt_zig.label
+
+        mtr_zig_ms, mtr_zig_mib = median_stats(() -> FastCSV.read_table(mixed_path))
+        mtr_csv_ms, mtr_csv_mib = median_stats(() -> CSV.File(mixed_path))
+        mtw_zig_ms, mtw_zig_mib = median_stats(() -> FastCSV.write_table(mixed_out_zig, mt_zig))
+        mtw_csv_ms, mtw_csv_mib = median_stats(() -> CSV.write(mixed_out_csv, mt_zig))
+
         lines = [
             "op,loader,rows,cols,file_mib,median_ms,alloc_mib,max_abs_diff",
             @sprintf("read,zig_fast_csv_t1,%d,%d,%.3f,%.3f,%.3f,%.1e", nrows, ncols, size_mib, t1_ms, t1_mib, diff_t1),
@@ -151,6 +184,10 @@ function main()
             @sprintf("write,julia_print_loop,%d,%d,%.3f,%.3f,%.3f,%.1e", nrows, ncols, size_mib, wj_ms, wj_mib, 0.0),
             @sprintf("cold_ttfr,zig_fast_csv,%d,%d,%.3f,%.3f,NaN,%.1e", nrows, ncols, size_mib, cold_zig_ms, diff_t2),
             @sprintf("cold_ttfr,csv_jl,%d,%d,%.3f,%.3f,NaN,%.1e", nrows, ncols, size_mib, cold_csv_ms, diff_ct2),
+            @sprintf("table_read,zig_fast_csv_table,%d,4,%.3f,%.3f,%.3f,0.0e+00", nrows, mixed_mib, mtr_zig_ms, mtr_zig_mib),
+            @sprintf("table_read,csv_jl_file,%d,4,%.3f,%.3f,%.3f,0.0e+00", nrows, mixed_mib, mtr_csv_ms, mtr_csv_mib),
+            @sprintf("table_write,zig_fast_csv_write_table,%d,4,%.3f,%.3f,%.3f,0.0e+00", nrows, mixed_mib, mtw_zig_ms, mtw_zig_mib),
+            @sprintf("table_write,csv_jl_write_table,%d,4,%.3f,%.3f,%.3f,0.0e+00", nrows, mixed_mib, mtw_csv_ms, mtw_csv_mib),
         ]
         output = join(lines, "\n") * "\n"
         print(output)

@@ -20,9 +20,11 @@ FastCSV
 ```@docs
 read_matrix
 read_columns
+read_table
 eachchunk
 CSVChunks
 write_matrix
+write_table
 csv_shape
 ```
 

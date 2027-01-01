@@ -52,6 +52,22 @@ cols = read_columns("wide.csv"; cols = ["time", "signal"], threads = 2)
 
 Unselected columns are skipped without numeric parsing, so files containing non-numeric columns can still be read cleanly when only numeric columns are selected.
 
+## Mixed-type tables and strings (`read_table`, `write_table`)
+
+For CSV files mixing integers, floats, and UTF-8 strings (including single-line RFC 4180 quoted fields, embedded delimiters, `""` escapes, and preserved whitespace inside quotes), use [`read_table`](@ref) and [`write_table`](@ref):
+
+```julia
+tbl = read_table("records.csv")                         # auto-inferred NamedTuple
+sub = read_table("records.csv"; cols = ["id", "name"], types = Dict("id" => Int64))
+write_table("out_records.csv", tbl)
+
+# All-string matrix or column dictionary
+smat, snames = read_matrix("records.csv"; T = String)
+scols = read_columns("records.csv"; T = String, cols = ["name"])
+```
+
+Type inference promotes cleanly in one native pass (`Int64` → `Float64` → `String`, with all-empty columns resolving to `Float64` filled with `NaN`). Duplicate header names are disambiguated (`name`, `name_2`, ...). `write_table` automatically quotes strings containing the delimiter, quotes, line breaks, or leading/trailing spaces so round-trips remain lossless.
+
 ## Out-of-core streaming (`eachchunk`)
 
 For files larger than available RAM, [`eachchunk`](@ref) streams fixed-size column-major batches without mapping or allocating the whole file:
