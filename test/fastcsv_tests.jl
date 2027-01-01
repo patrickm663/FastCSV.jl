@@ -323,5 +323,5 @@ end
 
 @testitem "Aqua quality checks" begin
     using Aqua
-    Aqua.test_all(FastCSV)
+    Aqua.test_all(FastCSV; stale_deps=(ignore=[:Downloads, :SHA],))
 end

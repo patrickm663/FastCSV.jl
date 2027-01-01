@@ -25,9 +25,12 @@ C89 `FILE` fallback (including Windows). It supports `Float64`, `Float32`, and
 """
 module FastCSV
 
-using Downloads
 using Libdl
-using SHA
+
+const _DOWNLOADS_ID = Base.PkgId(Base.UUID("f43a241f-c20a-4ad4-852c-f6b1247861c6"), "Downloads")
+const _SHA_ID = Base.PkgId(Base.UUID("ea8e919c-243c-51af-8825-aaa63cd721ce"), "SHA")
+_downloads_mod() = Base.require(_DOWNLOADS_ID)
+_sha_mod() = Base.require(_SHA_ID)
 
 export FastCSVError,
     CSVChunks,
@@ -118,7 +121,10 @@ function _verify_sha256(file_path::String, sums_path::String, asset::String)
         end
     end
     isempty(expected) && error("FastCSV: checksum entry for $asset not found in SHA256SUMS.txt")
-    actual = bytes2hex(open(SHA.sha256, file_path))
+    sha_mod = _sha_mod()
+    actual = bytes2hex(open(file_path, "r") do io
+        Base.invokelatest(sha_mod.sha256, io)
+    end)
     actual == expected || error("FastCSV: SHA-256 mismatch for $asset (expected $expected, got $actual)")
     return nothing
 end
@@ -204,8 +210,9 @@ function download_prebuilt!(;
     mktempdir() do dir
         tmp_lib = joinpath(dir, asset)
         tmp_sums = joinpath(dir, "SHA256SUMS.txt")
-        Downloads.download("$root_url/$asset", tmp_lib)
-        Downloads.download("$root_url/SHA256SUMS.txt", tmp_sums)
+        dl_mod = _downloads_mod()
+        Base.invokelatest(dl_mod.download, "$root_url/$asset", tmp_lib)
+        Base.invokelatest(dl_mod.download, "$root_url/SHA256SUMS.txt", tmp_sums)
         _verify_sha256(tmp_lib, tmp_sums, asset)
         tmp_out = string(dest_str, ".tmp.", getpid())
         try
