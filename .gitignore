@@ -1,0 +1,14 @@
+Manifest.toml
+docs/Manifest.toml
+docs/build/
+deps/usr/
+deps/build.log
+logs/
+.scratch/
+*.so
+*.dylib
+*.dll
+*.o
+*.a
+__pycache__/
+*.pyc
