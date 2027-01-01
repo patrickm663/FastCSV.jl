@@ -19,8 +19,9 @@ julia --startup-file=no --compile=min --project=. -e 'using Pkg; Pkg.build()'
 # Cold test suite (ReTestItems + Aqua)
 julia --startup-file=no --project=. -e 'using Pkg; Pkg.test()'
 
-# Reproducible benchmark
-julia --startup-file=no --project=. benchmark/bench_csv.jl
+# Reproducible benchmark (isolated benchmark/Project.toml with CSV.jl)
+julia --startup-file=no --project=benchmark -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'
+julia --startup-file=no --project=benchmark benchmark/bench_csv.jl --write
 
 # Local Documenter build (remotes disabled outside CI)
 julia --startup-file=no --project=docs docs/make.jl
