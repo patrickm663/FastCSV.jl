@@ -1,0 +1,170 @@
+@testitem "Basic read_matrix, csv_shape, and read_columns" begin
+    mktempdir() do dir
+        p = joinpath(dir, "basic.csv")
+        write(p, "a,b,c\n1.0,2.5,-3\n4.25,5.5e-2,6\n")
+
+        @test is_built()
+        @test isfile(library_path())
+        @test csv_shape(p) == (2, 3)
+
+        mat, names = read_matrix(p)
+        @test names == ["a", "b", "c"]
+        @test mat == [1.0 2.5 -3.0; 4.25 0.055 6.0]
+
+        cols = read_columns(p)
+        @test sort(collect(keys(cols))) == ["a", "b", "c"]
+        @test cols["b"] == [2.5, 0.055]
+    end
+end
+
+@testitem "Delimiters and header=false" begin
+    mktempdir() do dir
+        semi = joinpath(dir, "semi.csv")
+        write(semi, "x;y\n1;2\n3;4\n")
+        mat, names = read_matrix(semi; delim=';')
+        @test names == ["x", "y"]
+        @test mat == [1.0 2.0; 3.0 4.0]
+
+        tsv = joinpath(dir, "nohdr.tsv")
+        write(tsv, "10\t20\t30\n40\t50\t60\n")
+        @test csv_shape(tsv; delim='\t', header=false) == (2, 3)
+        mat_t, names_t = read_matrix(tsv; delim='\t', header=false)
+        @test names_t == ["col1", "col2", "col3"]
+        @test mat_t == [10.0 20.0 30.0; 40.0 50.0 60.0]
+    end
+end
+
+@testitem "CRLF, blank lines, whitespace, quoted headers, and UTF-8 BOM" begin
+    mktempdir() do dir
+        p = joinpath(dir, "messy.csv")
+        bom = UInt8[0xEF, 0xBB, 0xBF]
+        content = "\"first col\" ;  \"second\"\"col\" ; c \r\n\r\n  1.5 ; 2.5e-3 ; -4 \r\n  +7 ; 0.0 ; 3.25\r\n\r\n"
+        open(p, "w") do io
+            write(io, bom)
+            write(io, content)
+        end
+
+        @test csv_shape(p; delim=';') == (2, 3)
+        mat, names = read_matrix(p; delim=';')
+        @test names == ["first col", "second\"col", "c"]
+        @test mat == [1.5 2.5e-3 -4.0; 7.0 0.0 3.25]
+    end
+end
+
+@testitem "Missing tokens, scientific notation, and infinities" begin
+    mktempdir() do dir
+        p = joinpath(dir, "special.csv")
+        write(p, "a,b,c,d\nNA,NaN,nan,\n1.25e-12,-3.5E+4,Inf,-Inf\n")
+
+        mat, _ = read_matrix(p)
+        @test size(mat) == (2, 4)
+        @test all(isnan, mat[1, :])
+        @test mat[2, 1] == 1.25e-12
+        @test mat[2, 2] == -3.5e4
+        @test mat[2, 3] == Inf
+        @test mat[2, 4] == -Inf
+    end
+end
+
+@testitem "Error codes and ArgumentError validation" begin
+    mktempdir() do dir
+        missing_path = joinpath(dir, "does-not-exist.csv")
+        err1 = try
+            read_matrix(missing_path)
+            nothing
+        catch e
+            e
+        end
+        @test err1 isa FastCSVError
+        @test err1.code == -1
+        @test occursin("FastCSVError(-1)", sprint(showerror, err1))
+
+        empty_p = joinpath(dir, "empty.csv")
+        write(empty_p, "\n  \r\n")
+        err2 = try
+            csv_shape(empty_p)
+            nothing
+        catch e
+            e
+        end
+        @test err2 isa FastCSVError
+        @test err2.code == -2
+
+        hdr_only = joinpath(dir, "hdr_only.csv")
+        write(hdr_only, "a,b,c\n")
+        err2b = try
+            read_matrix(hdr_only)
+            nothing
+        catch e
+            e
+        end
+        @test err2b isa FastCSVError
+        @test err2b.code == -2
+
+        ragged = joinpath(dir, "ragged.csv")
+        write(ragged, "a,b\n1,2\n3\n")
+        err3 = try
+            read_matrix(ragged)
+            nothing
+        catch e
+            e
+        end
+        @test err3 isa FastCSVError
+        @test err3.code == -3
+
+        bad_num = joinpath(dir, "bad_num.csv")
+        write(bad_num, "a,b\n1,2\n3,oops\n")
+        err4 = try
+            read_matrix(bad_num)
+            nothing
+        catch e
+            e
+        end
+        @test err4 isa FastCSVError
+        @test err4.code == -4
+
+        too_long = joinpath(dir, "long.csv")
+        write(too_long, "a\n" * repeat("1", 70_000) * "\n")
+        err5 = try
+            csv_shape(too_long)
+            nothing
+        catch e
+            e
+        end
+        @test err5 isa FastCSVError
+        @test err5.code == -5
+
+        @test_throws ArgumentError read_matrix(hdr_only; delim='€')
+    end
+end
+
+@testitem "Large-file exactness against Base.parse" begin
+    nrows, ncols = 10_000, 6
+    mktempdir() do dir
+        p = joinpath(dir, "exact.csv")
+        ref = Matrix{Float64}(undef, nrows, ncols)
+        open(p, "w") do io
+            println(io, join(["x$c" for c in 1:ncols], ","))
+            for r in 1:nrows
+                for c in 1:ncols
+                    c > 1 && print(io, ',')
+                    v = sin(0.017 * r + 0.41 * c) * (c == ncols ? 1e-5 : 100.0)
+                    s = string(v)
+                    ref[r, c] = parse(Float64, s)
+                    print(io, s)
+                end
+                println(io)
+            end
+        end
+
+        got, names = read_matrix(p)
+        @test names == ["x1", "x2", "x3", "x4", "x5", "x6"]
+        @test size(got) == (nrows, ncols)
+        @test maximum(abs, got .- ref) == 0.0
+    end
+end
+
+@testitem "Aqua quality checks" begin
+    using Aqua
+    Aqua.test_all(FastCSV)
+end
