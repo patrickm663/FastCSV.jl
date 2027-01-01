@@ -13,7 +13,9 @@ C89 `FILE` fallback (including Windows). It supports `Float64`, `Float32`, and
 # Exports
 - [`read_matrix`](@ref)
 - [`read_columns`](@ref)
+- [`read_table`](@ref)
 - [`write_matrix`](@ref)
+- [`write_table`](@ref)
 - [`eachchunk`](@ref)
 - [`CSVChunks`](@ref)
 - [`csv_shape`](@ref)
@@ -36,7 +38,9 @@ export FastCSVError,
     CSVChunks,
     read_matrix,
     read_columns,
+    read_table,
     write_matrix,
+    write_table,
     eachchunk,
     csv_shape,
     library_path,
@@ -44,7 +48,14 @@ export FastCSVError,
     build!,
     download_prebuilt!
 
-const SupportedValue = Union{Float64,Float32,Int64}
+const SupportedNumeric = Union{Float64,Float32,Int64}
+const SupportedValue = Union{Float64,Float32,Int64,String}
+
+const _TYPE_AUTO = Int32(0)
+const _TYPE_F64 = Int32(1)
+const _TYPE_F32 = Int32(2)
+const _TYPE_I64 = Int32(3)
+const _TYPE_STR = Int32(4)
 
 const _HANDLE = Ref{Ptr{Cvoid}}(C_NULL)
 const _LOADED_PATH = Ref{String}("")
@@ -60,6 +71,9 @@ const _CHUNK_READ_F64 = Ref{Ptr{Cvoid}}(C_NULL)
 const _CHUNK_READ_F32 = Ref{Ptr{Cvoid}}(C_NULL)
 const _CHUNK_READ_I64 = Ref{Ptr{Cvoid}}(C_NULL)
 const _CHUNK_CLOSE = Ref{Ptr{Cvoid}}(C_NULL)
+const _TABLE_INSPECT = Ref{Ptr{Cvoid}}(C_NULL)
+const _TABLE_READ = Ref{Ptr{Cvoid}}(C_NULL)
+const _TABLE_WRITE = Ref{Ptr{Cvoid}}(C_NULL)
 
 const _UTF8_BOM = UInt8[0xEF, 0xBB, 0xBF]
 
@@ -177,6 +191,9 @@ function _reset_handle!()
         _CHUNK_READ_F32[] = C_NULL
         _CHUNK_READ_I64[] = C_NULL
         _CHUNK_CLOSE[] = C_NULL
+        _TABLE_INSPECT[] = C_NULL
+        _TABLE_READ[] = C_NULL
+        _TABLE_WRITE[] = C_NULL
     end
     return nothing
 end
@@ -280,6 +297,9 @@ function _ensure_loaded()
     _CHUNK_READ_F32[] = Libdl.dlsym(h, :fast_csv_chunk_read_f32)
     _CHUNK_READ_I64[] = Libdl.dlsym(h, :fast_csv_chunk_read_i64)
     _CHUNK_CLOSE[] = Libdl.dlsym(h, :fast_csv_chunk_close)
+    _TABLE_INSPECT[] = Libdl.dlsym(h, :fast_csv_table_inspect)
+    _TABLE_READ[] = Libdl.dlsym(h, :fast_csv_table_read)
+    _TABLE_WRITE[] = Libdl.dlsym(h, :fast_csv_table_write)
     return nothing
 end
 
@@ -495,6 +515,21 @@ function read_matrix(
 )::Tuple{Matrix{V},Vector{String}} where {V<:SupportedValue}
     d = _validate_delim(delim)
     threads >= 1 || throw(ArgumentError("FastCSV: `threads` must be >= 1; got $threads"))
+    if V === String
+        p = String(path)
+        _ensure_loaded()
+        out_names, col_vecs = _read_table_vectors(p, d, delim, header, String, cols)
+        nrows = isempty(col_vecs) ? 0 : length(col_vecs[1])
+        ncols = length(col_vecs)
+        mat = Matrix{String}(undef, nrows, ncols)
+        for j in 1:ncols
+            cv = col_vecs[j]::Vector{String}
+            @inbounds for r in 1:nrows
+                mat[r, j] = cv[r]
+            end
+        end
+        return mat, out_names
+    end
     _ensure_loaded()
     p = String(path)
     hh = Int32(header ? 1 : 0)
@@ -570,7 +605,7 @@ Streaming out-of-core iterator returned by [`eachchunk`](@ref), yielding
 Always close via `close(chunks)` or use the `eachchunk(path) do chunks ... end`
 do-block form so the underlying file descriptor is released deterministically.
 """
-mutable struct CSVChunks{V<:SupportedValue}
+mutable struct CSVChunks{V<:SupportedNumeric}
     handle::Ptr{Cvoid}
     path::String
     names::Vector{String}
@@ -592,7 +627,7 @@ function Base.close(ch::CSVChunks)
     return nothing
 end
 
-function Base.iterate(ch::CSVChunks{V}, state=nothing) where {V<:SupportedValue}
+function Base.iterate(ch::CSVChunks{V}, state=nothing) where {V<:SupportedNumeric}
     ch.closed && return nothing
     buf = Matrix{V}(undef, ch.chunk_rows, ch.out_ncols)
     rows_ref = Ref{Int64}(0)
@@ -655,7 +690,7 @@ function eachchunk(
     header::Bool=true,
     T::Type{V}=Float64,
     cols=nothing,
-)::CSVChunks{V} where {V<:SupportedValue}
+)::CSVChunks{V} where {V<:SupportedNumeric}
     d = _validate_delim(delim)
     chunk_rows >= 1 || throw(ArgumentError("FastCSV: `chunk_rows` must be >= 1; got $chunk_rows"))
     _ensure_loaded()
@@ -729,7 +764,7 @@ function write_matrix(
     mat::AbstractMatrix{V};
     delim::Char=',',
     header=nothing,
-)::String where {V<:SupportedValue}
+)::String where {V<:SupportedNumeric}
     d = _validate_delim(delim)
     _ensure_loaded()
     p = String(path)
@@ -750,6 +785,378 @@ function write_matrix(
         p, d,
         header_line === nothing ? Ptr{UInt8}(C_NULL) : pointer(codeunits(header_line)),
         buf, Int64(nrows), Int64(ncols), Int32(1),
+    )
+    _check_rc(rc, p)
+    return p
+end
+
+# =========================================================================
+# Mixed-column / string table API (NamedTuple & Dict)
+# =========================================================================
+
+_jl_type_to_code(::Type{Float64})::Int32 = _TYPE_F64
+_jl_type_to_code(::Type{Float32})::Int32 = _TYPE_F32
+_jl_type_to_code(::Type{Int64})::Int32 = _TYPE_I64
+_jl_type_to_code(::Type{String})::Int32 = _TYPE_STR
+_jl_type_to_code(T::Type) = throw(ArgumentError("FastCSV: unsupported column type $T (supported: Float64, Float32, Int64, String)"))
+
+function _code_to_jl_type(code::Int32)::DataType
+    code == _TYPE_F64 && return Float64
+    code == _TYPE_F32 && return Float32
+    code == _TYPE_I64 && return Int64
+    code == _TYPE_STR && return String
+    error("FastCSV: unknown column type code $code")
+end
+
+function _disambiguate_names(names::Vector{String})::Tuple{Vararg{Symbol}}
+    seen = Dict{String,Int}()
+    syms = Vector{Symbol}(undef, length(names))
+    for (i, raw) in enumerate(names)
+        base = isempty(raw) ? "col$i" : raw
+        n = get(seen, base, 0) + 1
+        seen[base] = n
+        final_name = n == 1 ? base : "$(base)_$n"
+        while n > 1 && haskey(seen, final_name)
+            n += 1
+            seen[base] = n
+            final_name = "$(base)_$n"
+        end
+        if final_name != base
+            seen[final_name] = 1
+        end
+        syms[i] = Symbol(final_name)
+    end
+    return Tuple(syms)
+end
+
+function _build_req_types(types, all_names::Vector{String}, max_cols::Int, has_header::Bool)::Vector{Int32}
+    req = fill(_TYPE_AUTO, max_cols)
+    if types === nothing
+        return req
+    elseif types isa Type
+        fill!(req, _jl_type_to_code(types))
+        return req
+    elseif types isa AbstractVector
+        length(types) <= max_cols || throw(ArgumentError("FastCSV: `types` vector longer than column count"))
+        for (i, T) in enumerate(types)
+            req[i] = _jl_type_to_code(T)
+        end
+        return req
+    elseif types isa AbstractDict
+        name_to_idx = has_header ? Dict{String,Int}(nm => i for (i, nm) in enumerate(all_names)) : Dict{String,Int}()
+        for (k, T) in types
+            code = _jl_type_to_code(T)
+            if k isa Integer
+                ki = Int(k)
+                (1 <= ki <= max_cols) || throw(ArgumentError("FastCSV: column index $ki out of range 1:$max_cols"))
+                req[ki] = code
+            elseif k isa AbstractString
+                has_header || throw(ArgumentError("FastCSV: column-name `types` overrides require `header=true`"))
+                idx = get(name_to_idx, String(k), 0)
+                idx == 0 && throw(ArgumentError("FastCSV: column name $(repr(String(k))) not found in header $all_names"))
+                req[idx] = code
+            else
+                throw(ArgumentError("FastCSV: `types` dict keys must be column names or integer indices"))
+            end
+        end
+        return req
+    else
+        throw(ArgumentError("FastCSV: `types` must be `nothing`, a DataType, a Vector, or a Dict"))
+    end
+end
+
+function _unpack_strings(bytes::Vector{UInt8}, offsets::Vector{Int64}, nrows::Int)::Vector{String}
+    out = Vector{String}(undef, nrows)
+    GC.@preserve bytes begin
+        base_ptr = isempty(bytes) ? Ptr{UInt8}(C_NULL) : pointer(bytes)
+        @inbounds for r in 1:nrows
+            s0 = Int(offsets[r])
+            s1 = Int(offsets[r + 1])
+            len = s1 - s0
+            out[r] = len == 0 ? "" : Base.unsafe_string(base_ptr + s0, len)
+        end
+    end
+    return out
+end
+
+function _pack_strings(vec::AbstractVector)::Tuple{Vector{UInt8},Vector{Int64}}
+    nrows = length(vec)
+    total = 0
+    for s in vec
+        total += ncodeunits(String(s))
+    end
+    bytes = Vector{UInt8}(undef, total)
+    offsets = Vector{Int64}(undef, nrows + 1)
+    offsets[1] = 0
+    pos = 1
+    for r in 1:nrows
+        cu = codeunits(String(vec[r]))
+        len = length(cu)
+        if len > 0
+            copyto!(bytes, pos, cu, 1, len)
+            pos += len
+        end
+        offsets[r + 1] = Int64(pos - 1)
+    end
+    return bytes, offsets
+end
+
+function _read_table_vectors(
+    p::String,
+    d::UInt8,
+    delim::Char,
+    has_header::Bool,
+    types,
+    cols,
+)::Tuple{Vector{String},Vector{Vector}}
+    header_names = has_header ? _read_header(p, delim, true, 0) : String[]
+    max_cols = has_header ? max(length(header_names), 1) : 256
+    if types isa AbstractVector
+        max_cols = max(max_cols, length(types))
+    end
+
+    nrows = 0
+    file_ncols = 0
+    out_types = Int32[]
+    str_bytes = Int64[]
+    while true
+        req_types = _build_req_types(types, header_names, max_cols, has_header)
+        out_types = zeros(Int32, max_cols)
+        str_bytes = zeros(Int64, max_cols)
+        nr_ref = Ref{Int64}(0)
+        nc_ref = Ref{Int64}(0)
+        rc = GC.@preserve req_types out_types str_bytes ccall(
+            _TABLE_INSPECT[], Int32,
+            (Cstring, UInt8, Int32, Ptr{Int32}, Ptr{Int64}, Ptr{Int64}, Ptr{Int32}, Int64, Ptr{Int64}),
+            p, d, Int32(has_header ? 1 : 0),
+            req_types, nr_ref, nc_ref, out_types, Int64(max_cols), str_bytes,
+        )
+        if rc == -4 && !has_header && max_cols < 65536
+            max_cols *= 2
+            continue
+        end
+        _check_rc(rc, p)
+        nrows = Int(nr_ref[])
+        file_ncols = Int(nc_ref[])
+        break
+    end
+
+    all_names = has_header ? header_names[1:file_ncols] : ["col$i" for i in 1:file_ncols]
+    sel, out_names = _resolve_cols(cols, all_names, file_ncols, has_header)
+    out_ncols = isempty(sel) ? file_ncols : length(sel)
+
+    sel_types = Vector{Int32}(undef, out_ncols)
+    num_vecs = Vector{Any}(undef, out_ncols)
+    num_ptrs = fill(Ptr{Cvoid}(C_NULL), out_ncols)
+    str_byte_vecs = Vector{Any}(undef, out_ncols)
+    str_off_vecs = Vector{Any}(undef, out_ncols)
+    str_byte_ptrs = fill(Ptr{UInt8}(C_NULL), out_ncols)
+    str_off_ptrs = fill(Ptr{Int64}(C_NULL), out_ncols)
+
+    for j in 1:out_ncols
+        src_c = isempty(sel) ? j : (Int(sel[j]) + 1)
+        code = out_types[src_c]
+        sel_types[j] = code
+        if code == _TYPE_F64
+            v = Vector{Float64}(undef, nrows)
+            num_vecs[j] = v
+            num_ptrs[j] = Ptr{Cvoid}(pointer(v))
+        elseif code == _TYPE_F32
+            v = Vector{Float32}(undef, nrows)
+            num_vecs[j] = v
+            num_ptrs[j] = Ptr{Cvoid}(pointer(v))
+        elseif code == _TYPE_I64
+            v = Vector{Int64}(undef, nrows)
+            num_vecs[j] = v
+            num_ptrs[j] = Ptr{Cvoid}(pointer(v))
+        elseif code == _TYPE_STR
+            nb = Int(str_bytes[src_c])
+            bv = Vector{UInt8}(undef, nb)
+            ov = Vector{Int64}(undef, nrows + 1)
+            ov[1] = 0
+            str_byte_vecs[j] = bv
+            str_off_vecs[j] = ov
+            str_byte_ptrs[j] = nb == 0 ? Ptr{UInt8}(C_NULL) : pointer(bv)
+            str_off_ptrs[j] = pointer(ov)
+        end
+    end
+
+    rc2 = GC.@preserve sel sel_types num_vecs num_ptrs str_byte_vecs str_off_vecs str_byte_ptrs str_off_ptrs ccall(
+        _TABLE_READ[], Int32,
+        (
+            Cstring, UInt8, Int32, Int64, Int64,
+            Ptr{Int64}, Int64, Ptr{Int32},
+            Ptr{Ptr{Cvoid}}, Ptr{Ptr{UInt8}}, Ptr{Ptr{Int64}},
+        ),
+        p, d, Int32(has_header ? 1 : 0), Int64(nrows), Int64(file_ncols),
+        isempty(sel) ? Ptr{Int64}(C_NULL) : pointer(sel), Int64(length(sel)), sel_types,
+        num_ptrs, str_byte_ptrs, str_off_ptrs,
+    )
+    _check_rc(rc2, p)
+
+    col_vecs = Vector{Vector}(undef, out_ncols)
+    for j in 1:out_ncols
+        code = sel_types[j]
+        if code == _TYPE_STR
+            col_vecs[j] = _unpack_strings(str_byte_vecs[j]::Vector{UInt8}, str_off_vecs[j]::Vector{Int64}, nrows)
+        else
+            col_vecs[j] = num_vecs[j]::Vector
+        end
+    end
+    return out_names, col_vecs
+end
+
+"""
+    read_table(path; delim=',', header=true, types=nothing, cols=nothing) -> NamedTuple
+
+Read a mixed-type delimited file (supporting single-line RFC 4180 quoted
+strings and UTF-8 text) directly into a column-oriented `NamedTuple` of typed
+vectors (`Vector{Float64}`, `Vector{Float32}`, `Vector{Int64}`, or
+`Vector{String}`).
+
+Column types are inferred automatically in one native Zig pass when
+`types=nothing`:
+- Integer tokens infer `Int64`, promoting to `Float64` on floats/`NA`/`NaN`/`Inf`.
+- Quoted tokens (including `""`) or non-numeric text promote the column to
+  `String`.
+- All-empty columns resolve to `Float64` filled with `NaN`.
+
+Duplicate header names are disambiguated automatically (`name`, `name_2`, ...).
+
+# Arguments
+- `path::AbstractString`: Path to the CSV file.
+- `delim::Char=','`: Single-byte ASCII field delimiter.
+- `header::Bool=true`: Whether the first non-blank line holds column names.
+- `types=nothing`: Optional override: a single `DataType` (`Float64`,
+  `Float32`, `Int64`, or `String`), a `Vector` of types matching file columns,
+  or a `Dict` mapping column names or 1-based indices to types.
+- `cols=nothing`: Optional 1-based column indices or header names to load.
+
+# Examples
+```julia
+tbl = read_table("records.csv")
+tbl_str = read_table("records.csv"; types=String)
+sub = read_table("records.csv"; cols=["id", "name"], types=Dict("id" => Int64))
+```
+"""
+function read_table(
+    path::AbstractString;
+    delim::Char=',',
+    header::Bool=true,
+    types=nothing,
+    cols=nothing,
+)
+    d = _validate_delim(delim)
+    _ensure_loaded()
+    out_names, col_vecs = _read_table_vectors(String(path), d, delim, header, types, cols)
+    syms = _disambiguate_names(out_names)
+    return NamedTuple{syms}(Tuple(col_vecs))
+end
+
+function _normalize_table_input(table, header)
+    if table isa NamedTuple
+        raw_names = header === nothing ? [String(k) for k in keys(table)] : [string(h) for h in header]
+        cols = Any[table[i] for i in 1:length(table)]
+        return raw_names, cols
+    elseif table isa AbstractDict
+        pairs_list = collect(pairs(table))
+        raw_names = header === nothing ? [string(first(kv)) for kv in pairs_list] : [string(h) for h in header]
+        cols = Any[last(kv) for kv in pairs_list]
+        return raw_names, cols
+    elseif table isa AbstractVector{<:Pair}
+        raw_names = header === nothing ? [string(first(kv)) for kv in table] : [string(h) for h in header]
+        cols = Any[last(kv) for kv in table]
+        return raw_names, cols
+    else
+        throw(ArgumentError("FastCSV: `table` must be a NamedTuple, Dict, or Vector{Pair} of columns"))
+    end
+end
+
+"""
+    write_table(path, table; delim=',', header=nothing) -> String
+
+Write a mixed-type column table (`NamedTuple`, `Dict`, or `Vector{Pair}` of
+equal-length `Float64`, `Float32`, `Int64`, or `AbstractString` vectors) to a
+delimited text file using the native Zig 64 KiB buffered writer, returning
+`String(path)`.
+
+String fields containing `delim`, `"`, `\\n`, or `\\r` are RFC 4180 quoted
+automatically (with `"` escaped as `""`). Non-finite floats are written as
+`NaN`, `Inf`, and `-Inf`.
+
+# Examples
+```julia
+write_table("out.csv", (id=[1, 2], name=["alpha", "beta, \"two\""], val=[1.5, NaN]))
+```
+"""
+function write_table(
+    path::AbstractString,
+    table;
+    delim::Char=',',
+    header=nothing,
+)::String
+    d = _validate_delim(delim)
+    _ensure_loaded()
+    p = String(path)
+
+    raw_names, cols = _normalize_table_input(table, header)
+    ncols = length(cols)
+    ncols > 0 || throw(ArgumentError("FastCSV: `table` must have at least one column"))
+    length(raw_names) == ncols || throw(
+        ArgumentError("FastCSV: header length $(length(raw_names)) does not match column count $ncols")
+    )
+    nrows = length(cols[1])
+    for j in 2:ncols
+        length(cols[j]) == nrows || throw(ArgumentError("FastCSV: all columns in `table` must have equal length"))
+    end
+
+    col_types = Vector{Int32}(undef, ncols)
+    num_vecs = Vector{Any}(undef, ncols)
+    num_ptrs = fill(Ptr{Cvoid}(C_NULL), ncols)
+    str_byte_vecs = Vector{Any}(undef, ncols)
+    str_off_vecs = Vector{Any}(undef, ncols)
+    str_byte_ptrs = fill(Ptr{UInt8}(C_NULL), ncols)
+    str_off_ptrs = fill(Ptr{Int64}(C_NULL), ncols)
+
+    for j in 1:ncols
+        col = cols[j]
+        T = eltype(col)
+        if T === Float64
+            v = col isa Vector{Float64} ? col : Vector{Float64}(col)
+            col_types[j] = _TYPE_F64
+            num_vecs[j] = v
+            num_ptrs[j] = Ptr{Cvoid}(pointer(v))
+        elseif T === Float32
+            v = col isa Vector{Float32} ? col : Vector{Float32}(col)
+            col_types[j] = _TYPE_F32
+            num_vecs[j] = v
+            num_ptrs[j] = Ptr{Cvoid}(pointer(v))
+        elseif T === Int64
+            v = col isa Vector{Int64} ? col : Vector{Int64}(col)
+            col_types[j] = _TYPE_I64
+            num_vecs[j] = v
+            num_ptrs[j] = Ptr{Cvoid}(pointer(v))
+        elseif T <: AbstractString
+            bv, ov = _pack_strings(col)
+            col_types[j] = _TYPE_STR
+            str_byte_vecs[j] = bv
+            str_off_vecs[j] = ov
+            str_byte_ptrs[j] = isempty(bv) ? Ptr{UInt8}(C_NULL) : pointer(bv)
+            str_off_ptrs[j] = pointer(ov)
+        else
+            throw(ArgumentError("FastCSV: unsupported column eltype $T for column $(raw_names[j])"))
+        end
+    end
+
+    header_line = join((_quote_header_field(nm, delim) for nm in raw_names), delim)
+    rc = GC.@preserve header_line col_types num_vecs num_ptrs str_byte_vecs str_off_vecs str_byte_ptrs str_off_ptrs ccall(
+        _TABLE_WRITE[], Int32,
+        (
+            Cstring, UInt8, Ptr{UInt8}, Int64, Int64,
+            Ptr{Int32}, Ptr{Ptr{Cvoid}}, Ptr{Ptr{UInt8}}, Ptr{Ptr{Int64}},
+        ),
+        p, d, pointer(codeunits(header_line)), Int64(nrows), Int64(ncols),
+        col_types, num_ptrs, str_byte_ptrs, str_off_ptrs,
     )
     _check_rc(rc, p)
     return p

@@ -1223,3 +1223,513 @@ export fn fast_csv_chunk_close(handle: ?*anyopaque) callconv(.c) void {
     _ = fclose(reader.fp);
     free(raw);
 }
+
+// =========================================================================
+// Mixed-column / string table API (single-line RFC 4180 quoting)
+// Type codes: 0 = auto, 1 = Float64, 2 = Float32, 3 = Int64, 4 = String
+// =========================================================================
+
+const TYPE_AUTO: i32 = 0;
+const TYPE_F64: i32 = 1;
+const TYPE_F32: i32 = 2;
+const TYPE_I64: i32 = 3;
+const TYPE_STR: i32 = 4;
+
+const CsvField = struct {
+    raw: []const u8,
+    quoted: bool,
+};
+
+const FieldIter = struct {
+    line: []const u8,
+    delim: u8,
+    pos: usize = 0,
+    done: bool = false,
+
+    fn next(self: *FieldIter, out_err: *i32) ?CsvField {
+        out_err.* = 0;
+        if (self.done) return null;
+
+        const n = self.line.len;
+        // Skip leading unquoted spaces/tabs to detect opening quote.
+        var p = self.pos;
+        while (p < n and (self.line[p] == ' ' or self.line[p] == '\t')) : (p += 1) {}
+
+        if (p < n and self.line[p] == '"') {
+            const content_start = p + 1;
+            var i = content_start;
+            while (i < n) : (i += 1) {
+                if (self.line[i] == '"') {
+                    if (i + 1 < n and self.line[i + 1] == '"') {
+                        i += 1;
+                        continue;
+                    }
+                    const content = self.line[content_start..i];
+                    var after = i + 1;
+                    while (after < n and (self.line[after] == ' ' or self.line[after] == '\t')) : (after += 1) {}
+                    if (after == n) {
+                        self.pos = n;
+                        self.done = true;
+                        return CsvField{ .raw = content, .quoted = true };
+                    }
+                    if (self.line[after] == self.delim) {
+                        self.pos = after + 1;
+                        return CsvField{ .raw = content, .quoted = true };
+                    }
+                    // Trailing junk after closing quote -> treat full token as unquoted error
+                    out_err.* = -4;
+                    return null;
+                }
+            }
+            // Unclosed quote on single line
+            out_err.* = -4;
+            return null;
+        }
+
+        const start = self.pos;
+        var i = start;
+        while (i < n and self.line[i] != self.delim) : (i += 1) {}
+        const tok = trimField(self.line[start..i]);
+        if (i == n) {
+            self.pos = n;
+            self.done = true;
+        } else {
+            self.pos = i + 1;
+        }
+        return CsvField{ .raw = tok, .quoted = false };
+    }
+};
+
+fn fieldUnescapedLen(field: CsvField) usize {
+    if (!field.quoted) return field.raw.len;
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < field.raw.len) : (i += 1) {
+        if (field.raw[i] == '"' and i + 1 < field.raw.len and field.raw[i + 1] == '"') {
+            i += 1;
+        }
+        len += 1;
+    }
+    return len;
+}
+
+fn writeFieldUnescaped(field: CsvField, dst: [*]u8) usize {
+    if (!field.quoted) {
+        if (field.raw.len > 0) @memcpy(dst[0..field.raw.len], field.raw);
+        return field.raw.len;
+    }
+    var out_i: usize = 0;
+    var i: usize = 0;
+    while (i < field.raw.len) : (i += 1) {
+        if (field.raw[i] == '"' and i + 1 < field.raw.len and field.raw[i + 1] == '"') {
+            dst[out_i] = '"';
+            i += 1;
+        } else {
+            dst[out_i] = field.raw[i];
+        }
+        out_i += 1;
+    }
+    return out_i;
+}
+
+fn inferFieldType(field: CsvField) i32 {
+    if (field.quoted) return TYPE_STR;
+    const tok = field.raw;
+    if (tok.len == 0) return TYPE_AUTO;
+    if (std.mem.eql(u8, tok, "NA") or
+        std.mem.eql(u8, tok, "NaN") or
+        std.mem.eql(u8, tok, "nan"))
+    {
+        return TYPE_F64;
+    }
+    if (std.fmt.parseInt(i64, tok, 10)) |_| {
+        return TYPE_I64;
+    } else |_| {}
+    if (std.fmt.parseFloat(f64, tok)) |_| {
+        return TYPE_F64;
+    } else |_| {}
+    return TYPE_STR;
+}
+
+fn promoteType(cur: i32, next: i32) i32 {
+    if (cur == TYPE_STR or next == TYPE_STR) return TYPE_STR;
+    if (cur == TYPE_F64 or next == TYPE_F64) return TYPE_F64;
+    if (cur == TYPE_I64 or next == TYPE_I64) return TYPE_I64;
+    return TYPE_AUTO;
+}
+
+const TableInspectCtx = struct {
+    delim: u8,
+    skip_header: bool,
+    saw_header: bool = false,
+    req_types: ?[*]const i32,
+    out_types: [*]i32,
+    out_str_bytes: [*]i64,
+    max_cols: usize,
+    rows: i64 = 0,
+    cols: usize = 0,
+};
+
+fn onTableInspectLine(ctx: *TableInspectCtx, raw_line: []const u8) i32 {
+    if (isLineBlank(raw_line)) return 0;
+    const line = std.mem.trimEnd(u8, raw_line, "\r");
+    var iter = FieldIter{ .line = line, .delim = ctx.delim };
+    var col: usize = 0;
+
+    if (ctx.skip_header and !ctx.saw_header) {
+        ctx.saw_header = true;
+        while (true) {
+            var ferr: i32 = 0;
+            _ = iter.next(&ferr) orelse {
+                if (ferr != 0) return ferr;
+                break;
+            };
+            col += 1;
+            if (col > ctx.max_cols) return -4;
+        }
+        if (col == 0) return -2;
+        ctx.cols = col;
+        var c: usize = 0;
+        while (c < ctx.cols) : (c += 1) {
+            const req = if (ctx.req_types) |rt| rt[c] else TYPE_AUTO;
+            ctx.out_types[c] = if (req >= TYPE_F64 and req <= TYPE_STR) req else TYPE_AUTO;
+            ctx.out_str_bytes[c] = 0;
+        }
+        return 0;
+    }
+
+    while (true) {
+        var ferr: i32 = 0;
+        const field = iter.next(&ferr) orelse {
+            if (ferr != 0) return ferr;
+            break;
+        };
+        if (ctx.cols == 0) {
+            if (col + 1 > ctx.max_cols) return -4;
+            const req = if (ctx.req_types) |rt| rt[col] else TYPE_AUTO;
+            ctx.out_types[col] = if (req >= TYPE_F64 and req <= TYPE_STR) req else TYPE_AUTO;
+            ctx.out_str_bytes[col] = 0;
+        } else if (col >= ctx.cols) {
+            return -3;
+        }
+
+        const req = if (ctx.req_types) |rt| rt[col] else TYPE_AUTO;
+        if (req == TYPE_AUTO) {
+            const inferred = inferFieldType(field);
+            ctx.out_types[col] = promoteType(ctx.out_types[col], inferred);
+        }
+        ctx.out_str_bytes[col] += @intCast(fieldUnescapedLen(field));
+        col += 1;
+    }
+
+    if (ctx.cols == 0) {
+        if (col == 0) return -2;
+        ctx.cols = col;
+    } else if (col != ctx.cols) {
+        return -3;
+    }
+    ctx.rows += 1;
+    return 0;
+}
+
+export fn fast_csv_table_inspect(
+    path: [*:0]const u8,
+    delim: u8,
+    has_header: i32,
+    req_types: ?[*]const i32,
+    out_nrows: *i64,
+    out_ncols: *i64,
+    out_types: [*]i32,
+    max_cols_i: i64,
+    out_str_bytes: [*]i64,
+) callconv(.c) i32 {
+    if (max_cols_i <= 0) return -4;
+    var ctx = TableInspectCtx{
+        .delim = delim,
+        .skip_header = has_header != 0,
+        .req_types = req_types,
+        .out_types = out_types,
+        .out_str_bytes = out_str_bytes,
+        .max_cols = @intCast(max_cols_i),
+    };
+    const rc = if (tryMmapFile(path)) |mf| blk: {
+        defer mf.deinit();
+        break :blk forEachLineSlice(stripUtf8Bom(mf.slice()), &ctx, onTableInspectLine);
+    } else forEachLineFile(path, &ctx, onTableInspectLine);
+
+    if (rc != 0) return rc;
+    if (ctx.rows == 0 or ctx.cols == 0) return -2;
+
+    var c: usize = 0;
+    while (c < ctx.cols) : (c += 1) {
+        if (ctx.out_types[c] == TYPE_AUTO) ctx.out_types[c] = TYPE_F64;
+    }
+    out_nrows.* = ctx.rows;
+    out_ncols.* = @intCast(ctx.cols);
+    return 0;
+}
+
+const TableReadCtx = struct {
+    delim: u8,
+    skip_header: bool,
+    saw_header: bool = false,
+    nrows: usize,
+    file_ncols: usize,
+    sel_cols: ?[*]const i64,
+    n_sel: usize,
+    out_ncols: usize,
+    col_types: [*]const i32,
+    num_bufs: [*]const ?*anyopaque,
+    str_bytes_bufs: [*]const ?[*]u8,
+    str_offsets_bufs: [*]const ?[*]i64,
+    str_cursors: [*]usize,
+    row: usize = 0,
+};
+
+fn storeTableField(ctx: *TableReadCtx, out_j: usize, field: CsvField) i32 {
+    const ty = ctx.col_types[out_j];
+    const row = ctx.row;
+    if (ty == TYPE_F64) {
+        const ptr: [*]f64 = @ptrCast(@alignCast(ctx.num_bufs[out_j] orelse return -3));
+        const val = parseTypedToken(f64, field.raw) catch return -4;
+        ptr[row] = val;
+    } else if (ty == TYPE_F32) {
+        const ptr: [*]f32 = @ptrCast(@alignCast(ctx.num_bufs[out_j] orelse return -3));
+        const val = parseTypedToken(f32, field.raw) catch return -4;
+        ptr[row] = val;
+    } else if (ty == TYPE_I64) {
+        const ptr: [*]i64 = @ptrCast(@alignCast(ctx.num_bufs[out_j] orelse return -3));
+        const val = parseTypedToken(i64, field.raw) catch return -4;
+        ptr[row] = val;
+    } else if (ty == TYPE_STR) {
+        const off_ptr = ctx.str_offsets_bufs[out_j] orelse return -3;
+        const cur = ctx.str_cursors[out_j];
+        if (row == 0) off_ptr[0] = 0;
+        var written: usize = 0;
+        if (ctx.str_bytes_bufs[out_j]) |bptr| {
+            written = writeFieldUnescaped(field, bptr + cur);
+        } else {
+            written = fieldUnescapedLen(field);
+        }
+        const next_cur = cur + written;
+        ctx.str_cursors[out_j] = next_cur;
+        off_ptr[row + 1] = @intCast(next_cur);
+    } else {
+        return -3;
+    }
+    return 0;
+}
+
+fn onTableReadLine(ctx: *TableReadCtx, raw_line: []const u8) i32 {
+    if (isLineBlank(raw_line)) return 0;
+    const line = std.mem.trimEnd(u8, raw_line, "\r");
+    if (ctx.skip_header and !ctx.saw_header) {
+        ctx.saw_header = true;
+        return 0;
+    }
+    if (ctx.row >= ctx.nrows) return -3;
+
+    var iter = FieldIter{ .line = line, .delim = ctx.delim };
+    var col: usize = 0;
+    while (true) {
+        var ferr: i32 = 0;
+        const field = iter.next(&ferr) orelse {
+            if (ferr != 0) return ferr;
+            break;
+        };
+        if (col >= ctx.file_ncols) return -3;
+
+        if (ctx.n_sel == 0) {
+            const rc = storeTableField(ctx, col, field);
+            if (rc != 0) return rc;
+        } else {
+            const sptr = ctx.sel_cols.?;
+            var j: usize = 0;
+            while (j < ctx.n_sel) : (j += 1) {
+                if (@as(usize, @intCast(sptr[j])) == col) {
+                    const rc = storeTableField(ctx, j, field);
+                    if (rc != 0) return rc;
+                }
+            }
+        }
+        col += 1;
+    }
+    if (col != ctx.file_ncols) return -3;
+    ctx.row += 1;
+    return 0;
+}
+
+export fn fast_csv_table_read(
+    path: [*:0]const u8,
+    delim: u8,
+    has_header: i32,
+    nrows_i: i64,
+    file_ncols_i: i64,
+    sel_cols: ?[*]const i64,
+    n_sel_i: i64,
+    col_types: [*]const i32,
+    num_bufs: [*]const ?*anyopaque,
+    str_bytes_bufs: [*]const ?[*]u8,
+    str_offsets_bufs: [*]const ?[*]i64,
+) callconv(.c) i32 {
+    if (nrows_i <= 0 or file_ncols_i <= 0) return -3;
+    const file_ncols: usize = @intCast(file_ncols_i);
+    const sel_rc = validateSelection(file_ncols, sel_cols, n_sel_i);
+    if (sel_rc != 0) return sel_rc;
+    const n_sel: usize = @intCast(n_sel_i);
+    const out_ncols: usize = if (n_sel == 0) file_ncols else n_sel;
+
+    const cursors_raw = malloc(out_ncols * @sizeOf(usize)) orelse return -1;
+    defer free(cursors_raw);
+    const cursors: [*]usize = @ptrCast(@alignCast(cursors_raw));
+    var j: usize = 0;
+    while (j < out_ncols) : (j += 1) {
+        cursors[j] = 0;
+    }
+
+    var ctx = TableReadCtx{
+        .delim = delim,
+        .skip_header = has_header != 0,
+        .nrows = @intCast(nrows_i),
+        .file_ncols = file_ncols,
+        .sel_cols = sel_cols,
+        .n_sel = n_sel,
+        .out_ncols = out_ncols,
+        .col_types = col_types,
+        .num_bufs = num_bufs,
+        .str_bytes_bufs = str_bytes_bufs,
+        .str_offsets_bufs = str_offsets_bufs,
+        .str_cursors = cursors,
+    };
+
+    const rc = if (tryMmapFile(path)) |mf| blk: {
+        defer mf.deinit();
+        break :blk forEachLineSlice(stripUtf8Bom(mf.slice()), &ctx, onTableReadLine);
+    } else forEachLineFile(path, &ctx, onTableReadLine);
+
+    if (rc != 0) return rc;
+    if (ctx.row != ctx.nrows) return -3;
+    return 0;
+}
+
+fn writeQuotedString(writer: *BufWriter, s: []const u8, delim: u8) i32 {
+    var needs_quote = s.len > 0 and (s[0] == ' ' or s[0] == '\t' or s[s.len - 1] == ' ' or s[s.len - 1] == '\t');
+    if (!needs_quote) {
+        for (s) |ch| {
+            if (ch == delim or ch == '"' or ch == '\n' or ch == '\r') {
+                needs_quote = true;
+                break;
+            }
+        }
+    }
+    if (!needs_quote) return writer.writeBytes(s);
+    if (writer.writeByte('"') != 0) return -1;
+    for (s) |ch| {
+        if (ch == '"') {
+            if (writer.writeBytes("\"\"") != 0) return -1;
+        } else {
+            if (writer.writeByte(ch) != 0) return -1;
+        }
+    }
+    return writer.writeByte('"');
+}
+
+export fn fast_csv_table_write(
+    path: [*:0]const u8,
+    delim: u8,
+    header_line: ?[*:0]const u8,
+    nrows_i: i64,
+    ncols_i: i64,
+    col_types: [*]const i32,
+    num_bufs: [*]const ?*const anyopaque,
+    str_bytes_bufs: [*]const ?[*]const u8,
+    str_offsets_bufs: [*]const ?[*]const i64,
+) callconv(.c) i32 {
+    if (nrows_i < 0 or ncols_i <= 0) return -3;
+    const fp = fopen(path, "wb") orelse return -1;
+    var writer = BufWriter{ .fp = fp };
+
+    if (header_line) |hdr_ptr| {
+        const hdr = std.mem.span(hdr_ptr);
+        if (writer.writeBytes(hdr) != 0 or writer.writeByte('\n') != 0) {
+            _ = fclose(fp);
+            return -1;
+        }
+    }
+
+    const nrows: usize = @intCast(nrows_i);
+    const ncols: usize = @intCast(ncols_i);
+    var tmp: [64]u8 = undefined;
+
+    var r: usize = 0;
+    while (r < nrows) : (r += 1) {
+        var c: usize = 0;
+        while (c < ncols) : (c += 1) {
+            if (c > 0 and writer.writeByte(delim) != 0) {
+                _ = fclose(fp);
+                return -1;
+            }
+            const ty = col_types[c];
+            if (ty == TYPE_F64) {
+                const ptr: [*]const f64 = @ptrCast(@alignCast(num_bufs[c] orelse {
+                    _ = fclose(fp);
+                    return -3;
+                }));
+                if (writer.writeBytes(formatValue(f64, ptr[r], &tmp)) != 0) {
+                    _ = fclose(fp);
+                    return -1;
+                }
+            } else if (ty == TYPE_F32) {
+                const ptr: [*]const f32 = @ptrCast(@alignCast(num_bufs[c] orelse {
+                    _ = fclose(fp);
+                    return -3;
+                }));
+                if (writer.writeBytes(formatValue(f32, ptr[r], &tmp)) != 0) {
+                    _ = fclose(fp);
+                    return -1;
+                }
+            } else if (ty == TYPE_I64) {
+                const ptr: [*]const i64 = @ptrCast(@alignCast(num_bufs[c] orelse {
+                    _ = fclose(fp);
+                    return -3;
+                }));
+                if (writer.writeBytes(formatValue(i64, ptr[r], &tmp)) != 0) {
+                    _ = fclose(fp);
+                    return -1;
+                }
+            } else if (ty == TYPE_STR) {
+                const off_ptr = str_offsets_bufs[c] orelse {
+                    _ = fclose(fp);
+                    return -3;
+                };
+                const start: usize = @intCast(off_ptr[r]);
+                const end: usize = @intCast(off_ptr[r + 1]);
+                const s: []const u8 = if (end > start) blk: {
+                    const bptr = str_bytes_bufs[c] orelse {
+                        _ = fclose(fp);
+                        return -3;
+                    };
+                    break :blk bptr[start..end];
+                } else "";
+                if (writeQuotedString(&writer, s, delim) != 0) {
+                    _ = fclose(fp);
+                    return -1;
+                }
+            } else {
+                _ = fclose(fp);
+                return -3;
+            }
+        }
+        if (writer.writeByte('\n') != 0) {
+            _ = fclose(fp);
+            return -1;
+        }
+    }
+
+    if (writer.flush() != 0 or ferror(fp) != 0) {
+        _ = fclose(fp);
+        return -1;
+    }
+    if (fclose(fp) != 0) return -1;
+    return 0;
+}

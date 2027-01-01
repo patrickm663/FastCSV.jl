@@ -146,6 +146,54 @@ int32_t fast_csv_chunk_read_i64(
 
 void fast_csv_chunk_close(void *handle);
 
+/*
+ * Mixed-column / string table API (single-line RFC 4180 quoting).
+ * Column type codes:
+ *   0  Auto-infer (inspect only)
+ *   1  Float64
+ *   2  Float32
+ *   3  Int64
+ *   4  String (UTF-8 packed bytes + (nrows + 1) Int64 offsets)
+ */
+
+int32_t fast_csv_table_inspect(
+    const char *path,
+    uint8_t delim,
+    int32_t has_header,
+    const int32_t *req_types,
+    int64_t *out_nrows,
+    int64_t *out_ncols,
+    int32_t *out_types,
+    int64_t max_cols,
+    int64_t *out_str_bytes
+);
+
+int32_t fast_csv_table_read(
+    const char *path,
+    uint8_t delim,
+    int32_t has_header,
+    int64_t nrows,
+    int64_t file_ncols,
+    const int64_t *sel_cols,
+    int64_t n_sel,
+    const int32_t *col_types,
+    void *const *num_bufs,
+    uint8_t *const *str_bytes_bufs,
+    int64_t *const *str_offsets_bufs
+);
+
+int32_t fast_csv_table_write(
+    const char *path,
+    uint8_t delim,
+    const char *header_line,
+    int64_t nrows,
+    int64_t ncols,
+    const int32_t *col_types,
+    const void *const *num_bufs,
+    const uint8_t *const *str_bytes_bufs,
+    const int64_t *const *str_offsets_bufs
+);
+
 #ifdef __cplusplus
 }
 #endif
