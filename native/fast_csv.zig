@@ -1,18 +1,51 @@
-// Portable zero-allocation streaming numeric CSV loader for Julia.
-// Uses ISO C89 FILE I/O (fopen/fread/ferror/fclose) and std.fmt.parseFloat
-// so the library builds cleanly across Linux, Termux glibc, macOS, and Windows
-// on Zig 0.15-0.17+.
+// Portable SIMD-accelerated streaming numeric CSV loader and writer for Julia.
+// Uses @Vector(16, u8) byte scanning, zero-copy POSIX mmap with optional
+// multithreaded chunk parsing, and ISO C89 FILE fallback (including Windows).
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const CHUNK_SIZE: usize = 65536;
 const MAX_LINE: usize = 65536;
+const WRITE_BUF_SIZE: usize = 65536;
+const MT_MIN_BYTES: usize = 262144;
+const MAX_THREADS: usize = 8;
 
 const FILE = opaque {};
 extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*FILE;
 extern "c" fn fread(ptr: [*]u8, size: usize, nmemb: usize, stream: *FILE) usize;
+extern "c" fn fwrite(ptr: [*]const u8, size: usize, nmemb: usize, stream: *FILE) usize;
 extern "c" fn ferror(stream: *FILE) c_int;
 extern "c" fn fclose(stream: *FILE) c_int;
+
+const is_posix = builtin.os.tag != .windows;
+extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+extern "c" fn close(fd: c_int) c_int;
+extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
+extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) *anyopaque;
+extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
+
+const SEEK_END: c_int = 2;
+const PROT_READ: c_int = 1;
+const MAP_PRIVATE: c_int = 2;
+
+const Vec16 = @Vector(16, u8);
+
+fn findByteSimd(haystack: []const u8, needle: u8) ?usize {
+    const needles: Vec16 = @splat(needle);
+    var i: usize = 0;
+    while (i + 16 <= haystack.len) : (i += 16) {
+        const chunk: Vec16 = haystack[i..][0..16].*;
+        const mask: u16 = @bitCast(chunk == needles);
+        if (mask != 0) {
+            return i + @ctz(mask);
+        }
+    }
+    while (i < haystack.len) : (i += 1) {
+        if (haystack[i] == needle) return i;
+    }
+    return null;
+}
 
 fn trimField(s: []const u8) []const u8 {
     return std.mem.trim(u8, s, " \t\r");
@@ -29,24 +62,105 @@ fn isLineBlank(s: []const u8) bool {
     return trimField(s).len == 0;
 }
 
-fn countCols(line: []const u8, delim: u8) i64 {
+fn countColsSimd(line: []const u8, delim: u8) i64 {
     var cols: i64 = 1;
-    for (line) |ch| {
-        if (ch == delim) cols += 1;
+    var rest = line;
+    while (findByteSimd(rest, delim)) |pos| {
+        cols += 1;
+        rest = rest[pos + 1 ..];
     }
     return cols;
 }
 
-fn parseNumericToken(raw: []const u8) !f64 {
+fn parseTypedToken(comptime T: type, raw: []const u8) !T {
     const tok = trimField(raw);
-    if (tok.len == 0 or
-        std.mem.eql(u8, tok, "NA") or
-        std.mem.eql(u8, tok, "NaN") or
-        std.mem.eql(u8, tok, "nan"))
-    {
-        return std.math.nan(f64);
+    if (T == f64 or T == f32) {
+        if (tok.len == 0 or
+            std.mem.eql(u8, tok, "NA") or
+            std.mem.eql(u8, tok, "NaN") or
+            std.mem.eql(u8, tok, "nan"))
+        {
+            return std.math.nan(T);
+        }
+        return std.fmt.parseFloat(T, tok);
+    } else if (T == i64) {
+        if (tok.len == 0) return error.InvalidInteger;
+        return std.fmt.parseInt(i64, tok, 10);
+    } else {
+        @compileError("unsupported CSV value type");
     }
-    return std.fmt.parseFloat(f64, tok);
+}
+
+const MappedFile = struct {
+    ptr: *anyopaque,
+    len: usize,
+
+    fn slice(self: MappedFile) []const u8 {
+        const bytes: [*]const u8 = @ptrCast(self.ptr);
+        return bytes[0..self.len];
+    }
+
+    fn deinit(self: MappedFile) void {
+        if (is_posix) {
+            _ = munmap(self.ptr, self.len);
+        }
+    }
+};
+
+fn tryMmapFile(path: [*:0]const u8) ?MappedFile {
+    if (!is_posix) return null;
+    const fd = open(path, 0);
+    if (fd < 0) return null;
+    defer _ = close(fd);
+
+    const end_pos = lseek(fd, 0, SEEK_END);
+    if (end_pos <= 0) return null;
+    const len: usize = @intCast(end_pos);
+    const mapped = mmap(null, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (@intFromPtr(mapped) == std.math.maxInt(usize)) return null;
+    return MappedFile{ .ptr = mapped, .len = len };
+}
+
+fn countHeaderCols(line: []const u8, delim: u8) i64 {
+    var cols: i64 = 1;
+    var in_quotes = false;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        const ch = line[i];
+        if (ch == '"') {
+            if (in_quotes and i + 1 < line.len and line[i + 1] == '"') {
+                i += 1;
+            } else {
+                in_quotes = !in_quotes;
+            }
+        } else if (!in_quotes and ch == delim) {
+            cols += 1;
+        }
+    }
+    return cols;
+}
+
+fn forEachLineSlice(
+    data: []const u8,
+    ctx: anytype,
+    comptime callback: fn (@TypeOf(ctx), []const u8) i32,
+) i32 {
+    var pos: usize = 0;
+    while (pos < data.len) {
+        const rest = data[pos..];
+        if (findByteSimd(rest, '\n')) |rel| {
+            if (rel > MAX_LINE) return -5;
+            const rc = callback(ctx, rest[0..rel]);
+            if (rc != 0) return rc;
+            pos += rel + 1;
+        } else {
+            if (rest.len > MAX_LINE) return -5;
+            const rc = callback(ctx, rest);
+            if (rc != 0) return rc;
+            break;
+        }
+    }
+    return 0;
 }
 
 fn dispatchLine(
@@ -62,7 +176,7 @@ fn dispatchLine(
     return callback(ctx, raw);
 }
 
-fn forEachLine(
+fn forEachLineFile(
     path: [*:0]const u8,
     ctx: anytype,
     comptime callback: fn (@TypeOf(ctx), []const u8) i32,
@@ -83,10 +197,9 @@ fn forEachLine(
         }
 
         var start: usize = 0;
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            if (chunk[i] == '\n') {
-                const seg = chunk[start..i];
+        while (start < n) {
+            if (findByteSimd(chunk[start..n], '\n')) |rel| {
+                const seg = chunk[start .. start + rel];
                 if (line_len == 0) {
                     const rc = dispatchLine(&first_line, seg, ctx, callback);
                     if (rc != 0) return rc;
@@ -97,14 +210,14 @@ fn forEachLine(
                     if (rc != 0) return rc;
                     line_len = 0;
                 }
-                start = i + 1;
+                start += rel + 1;
+            } else {
+                const rem = chunk[start..n];
+                if (line_len + rem.len > line_buf.len) return -5;
+                @memcpy(line_buf[line_len .. line_len + rem.len], rem);
+                line_len += rem.len;
+                break;
             }
-        }
-        if (start < n) {
-            const rem = chunk[start..n];
-            if (line_len + rem.len > line_buf.len) return -5;
-            @memcpy(line_buf[line_len .. line_len + rem.len], rem);
-            line_len += rem.len;
         }
     }
 
@@ -128,10 +241,10 @@ fn onShapeLine(ctx: *ShapeCtx, raw_line: []const u8) i32 {
     const line = std.mem.trimEnd(u8, raw_line, "\r");
     if (ctx.skip_header and !ctx.saw_header) {
         ctx.saw_header = true;
-        ctx.cols = countCols(line, ctx.delim);
+        ctx.cols = countHeaderCols(line, ctx.delim);
         return 0;
     }
-    const c = countCols(line, ctx.delim);
+    const c = countColsSimd(line, ctx.delim);
     if (ctx.cols == 0) {
         ctx.cols = c;
     } else if (c != ctx.cols) {
@@ -152,7 +265,11 @@ export fn fast_csv_shape(
         .delim = delim,
         .skip_header = has_header != 0,
     };
-    const rc = forEachLine(path, &ctx, onShapeLine);
+    const rc = if (tryMmapFile(path)) |mf| blk: {
+        defer mf.deinit();
+        break :blk forEachLineSlice(stripUtf8Bom(mf.slice()), &ctx, onShapeLine);
+    } else forEachLineFile(path, &ctx, onShapeLine);
+
     if (rc != 0) return rc;
     if (ctx.rows == 0 or ctx.cols == 0) return -2;
     out_rows.* = ctx.rows;
@@ -160,44 +277,335 @@ export fn fast_csv_shape(
     return 0;
 }
 
-const ReadCtx = struct {
-    delim: u8,
-    skip_header: bool,
-    saw_header: bool = false,
-    out_buf: [*]f64,
-    nrows: usize,
-    ncols: usize,
-    col_major: bool,
-    row: usize = 0,
-};
+fn validateSelection(file_ncols: usize, sel_cols: ?[*]const i64, n_sel: i64) i32 {
+    if (n_sel < 0) return -3;
+    if (n_sel == 0) return 0;
+    const ptr = sel_cols orelse return -3;
+    const count: usize = @intCast(n_sel);
+    var j: usize = 0;
+    while (j < count) : (j += 1) {
+        if (ptr[j] < 0 or @as(usize, @intCast(ptr[j])) >= file_ncols) return -3;
+    }
+    return 0;
+}
 
-fn onReadLine(ctx: *ReadCtx, raw_line: []const u8) i32 {
-    if (isLineBlank(raw_line)) return 0;
+fn colIsSelected(col: usize, sel_cols: [*]const i64, n_sel: usize) bool {
+    var j: usize = 0;
+    while (j < n_sel) : (j += 1) {
+        if (@as(usize, @intCast(sel_cols[j])) == col) return true;
+    }
+    return false;
+}
+
+fn parseDataLine(
+    comptime T: type,
+    raw_line: []const u8,
+    delim: u8,
+    out_buf: [*]T,
+    nrows: usize,
+    file_ncols: usize,
+    out_ncols: usize,
+    col_major: bool,
+    sel_cols: ?[*]const i64,
+    n_sel: usize,
+    row: usize,
+) i32 {
     const line = std.mem.trimEnd(u8, raw_line, "\r");
+    var col: usize = 0;
+    var start: usize = 0;
+    while (col < file_ncols) : (col += 1) {
+        const end = if (findByteSimd(line[start..], delim)) |rel| start + rel else line.len;
+        if (col + 1 < file_ncols and end == line.len) return -3;
+        if (col + 1 == file_ncols and end != line.len) return -3;
+
+        const tok = line[start..end];
+        if (n_sel == 0) {
+            const val = parseTypedToken(T, tok) catch return -4;
+            const idx = if (col_major) col * nrows + row else row * out_ncols + col;
+            out_buf[idx] = val;
+        } else {
+            const ptr = sel_cols.?;
+            if (colIsSelected(col, ptr, n_sel)) {
+                const val = parseTypedToken(T, tok) catch return -4;
+                var j: usize = 0;
+                while (j < n_sel) : (j += 1) {
+                    if (@as(usize, @intCast(ptr[j])) == col) {
+                        const idx = if (col_major) j * nrows + row else row * out_ncols + j;
+                        out_buf[idx] = val;
+                    }
+                }
+            }
+        }
+        start = if (end < line.len) end + 1 else line.len;
+    }
+    return 0;
+}
+
+fn ReadCtx(comptime T: type) type {
+    return struct {
+        delim: u8,
+        skip_header: bool,
+        saw_header: bool = false,
+        out_buf: [*]T,
+        nrows: usize,
+        file_ncols: usize,
+        out_ncols: usize,
+        col_major: bool,
+        sel_cols: ?[*]const i64,
+        n_sel: usize,
+        row: usize = 0,
+        end_row: usize,
+        rc: i32 = 0,
+    };
+}
+
+fn onReadLineTyped(comptime T: type, ctx: *ReadCtx(T), raw_line: []const u8) i32 {
+    if (isLineBlank(raw_line)) return 0;
     if (ctx.skip_header and !ctx.saw_header) {
         ctx.saw_header = true;
         return 0;
     }
-    if (ctx.row >= ctx.nrows) return -3;
-
-    var col: usize = 0;
-    var start: usize = 0;
-    var i: usize = 0;
-    while (i <= line.len) : (i += 1) {
-        if (i == line.len or line[i] == ctx.delim) {
-            if (col >= ctx.ncols) return -3;
-            const val = parseNumericToken(line[start..i]) catch return -4;
-            const idx = if (ctx.col_major)
-                col * ctx.nrows + ctx.row
-            else
-                ctx.row * ctx.ncols + col;
-            ctx.out_buf[idx] = val;
-            col += 1;
-            start = i + 1;
-        }
-    }
-    if (col != ctx.ncols) return -3;
+    if (ctx.row >= ctx.end_row or ctx.row >= ctx.nrows) return -3;
+    const rc = parseDataLine(
+        T,
+        raw_line,
+        ctx.delim,
+        ctx.out_buf,
+        ctx.nrows,
+        ctx.file_ncols,
+        ctx.out_ncols,
+        ctx.col_major,
+        ctx.sel_cols,
+        ctx.n_sel,
+        ctx.row,
+    );
+    if (rc != 0) return rc;
     ctx.row += 1;
+    return 0;
+}
+
+fn skipHeaderOffset(data: []const u8, skip_header: bool) usize {
+    if (!skip_header) return 0;
+    var pos: usize = 0;
+    while (pos < data.len) {
+        const rest = data[pos..];
+        const end = if (findByteSimd(rest, '\n')) |rel| pos + rel else data.len;
+        const next_pos = if (end < data.len) end + 1 else data.len;
+        if (!isLineBlank(data[pos..end])) return next_pos;
+        pos = next_pos;
+    }
+    return data.len;
+}
+
+const CountCtx = struct {
+    data: []const u8,
+    rows: usize = 0,
+};
+
+fn countRowsWorker(ctx: *CountCtx) void {
+    var rows: usize = 0;
+    var pos: usize = 0;
+    while (pos < ctx.data.len) {
+        const rest = ctx.data[pos..];
+        const end = if (findByteSimd(rest, '\n')) |rel| pos + rel else ctx.data.len;
+        if (!isLineBlank(ctx.data[pos..end])) rows += 1;
+        pos = if (end < ctx.data.len) end + 1 else ctx.data.len;
+    }
+    ctx.rows = rows;
+}
+
+fn ParseWorker(comptime T: type) type {
+    return struct {
+        data: []const u8,
+        delim: u8,
+        out_buf: [*]T,
+        nrows: usize,
+        file_ncols: usize,
+        out_ncols: usize,
+        col_major: bool,
+        sel_cols: ?[*]const i64,
+        n_sel: usize,
+        start_row: usize,
+        end_row: usize,
+        rc: i32 = 0,
+
+        fn run(self: *@This()) void {
+            var ctx = ReadCtx(T){
+                .delim = self.delim,
+                .skip_header = false,
+                .saw_header = true,
+                .out_buf = self.out_buf,
+                .nrows = self.nrows,
+                .file_ncols = self.file_ncols,
+                .out_ncols = self.out_ncols,
+                .col_major = self.col_major,
+                .sel_cols = self.sel_cols,
+                .n_sel = self.n_sel,
+                .row = self.start_row,
+                .end_row = self.end_row,
+            };
+            const cb = struct {
+                fn call(c: *ReadCtx(T), line: []const u8) i32 {
+                    return onReadLineTyped(T, c, line);
+                }
+            }.call;
+            self.rc = forEachLineSlice(self.data, &ctx, cb);
+            if (self.rc == 0 and ctx.row != self.end_row) self.rc = -3;
+        }
+    };
+}
+
+fn readTypedEx(
+    comptime T: type,
+    path: [*:0]const u8,
+    delim: u8,
+    has_header: i32,
+    out_buf: [*]T,
+    nrows_i: i64,
+    file_ncols_i: i64,
+    col_major_i: i32,
+    sel_cols: ?[*]const i64,
+    n_sel_i: i64,
+    threads_i: i32,
+) i32 {
+    if (nrows_i <= 0 or file_ncols_i <= 0) return -3;
+    const nrows: usize = @intCast(nrows_i);
+    const file_ncols: usize = @intCast(file_ncols_i);
+    const sel_rc = validateSelection(file_ncols, sel_cols, n_sel_i);
+    if (sel_rc != 0) return sel_rc;
+    const n_sel: usize = @intCast(n_sel_i);
+    const out_ncols: usize = if (n_sel == 0) file_ncols else n_sel;
+    const col_major = col_major_i != 0;
+    const skip_header = has_header != 0;
+
+    if (tryMmapFile(path)) |mf| {
+        defer mf.deinit();
+        const full = stripUtf8Bom(mf.slice());
+        const data_start = skipHeaderOffset(full, skip_header);
+        const data = full[data_start..];
+        const nt_req: usize = @intCast(@min(@max(threads_i, 1), MAX_THREADS));
+
+        if (nt_req > 1 and data.len >= MT_MIN_BYTES) {
+            var bounds: [MAX_THREADS + 1]usize = @splat(0);
+            var n_chunks: usize = 0;
+            bounds[0] = 0;
+            var k: usize = 1;
+            while (k < nt_req) : (k += 1) {
+                const target = (data.len * k) / nt_req;
+                const prev = bounds[n_chunks];
+                if (target <= prev) continue;
+                if (target >= data.len) break;
+                const next_nl = findByteSimd(data[target..], '\n') orelse break;
+                const cut = target + next_nl + 1;
+                if (cut > prev and cut < data.len) {
+                    n_chunks += 1;
+                    bounds[n_chunks] = cut;
+                }
+            }
+            n_chunks += 1;
+            bounds[n_chunks] = data.len;
+
+            if (n_chunks > 1) {
+                var count_ctxs: [MAX_THREADS]CountCtx = undefined;
+                var c_threads: [MAX_THREADS - 1]?std.Thread = @splat(null);
+                var i: usize = 0;
+                while (i < n_chunks) : (i += 1) {
+                    count_ctxs[i] = CountCtx{ .data = data[bounds[i]..bounds[i + 1]] };
+                }
+                i = 1;
+                while (i < n_chunks) : (i += 1) {
+                    c_threads[i - 1] = std.Thread.spawn(.{}, countRowsWorker, .{&count_ctxs[i]}) catch null;
+                    if (c_threads[i - 1] == null) countRowsWorker(&count_ctxs[i]);
+                }
+                countRowsWorker(&count_ctxs[0]);
+                i = 1;
+                while (i < n_chunks) : (i += 1) {
+                    if (c_threads[i - 1]) |th| th.join();
+                }
+
+                var offsets: [MAX_THREADS + 1]usize = @splat(0);
+                var total_rows: usize = 0;
+                i = 0;
+                while (i < n_chunks) : (i += 1) {
+                    offsets[i] = total_rows;
+                    total_rows += count_ctxs[i].rows;
+                }
+                offsets[n_chunks] = total_rows;
+                if (total_rows != nrows) return -3;
+
+                var workers: [MAX_THREADS]ParseWorker(T) = undefined;
+                var p_threads: [MAX_THREADS - 1]?std.Thread = @splat(null);
+                i = 0;
+                while (i < n_chunks) : (i += 1) {
+                    workers[i] = ParseWorker(T){
+                        .data = data[bounds[i]..bounds[i + 1]],
+                        .delim = delim,
+                        .out_buf = out_buf,
+                        .nrows = nrows,
+                        .file_ncols = file_ncols,
+                        .out_ncols = out_ncols,
+                        .col_major = col_major,
+                        .sel_cols = sel_cols,
+                        .n_sel = n_sel,
+                        .start_row = offsets[i],
+                        .end_row = offsets[i + 1],
+                    };
+                }
+                i = 1;
+                while (i < n_chunks) : (i += 1) {
+                    p_threads[i - 1] = std.Thread.spawn(.{}, ParseWorker(T).run, .{&workers[i]}) catch null;
+                    if (p_threads[i - 1] == null) workers[i].run();
+                }
+                workers[0].run();
+                i = 1;
+                while (i < n_chunks) : (i += 1) {
+                    if (p_threads[i - 1]) |th| th.join();
+                }
+                i = 0;
+                while (i < n_chunks) : (i += 1) {
+                    if (workers[i].rc != 0) return workers[i].rc;
+                }
+                return 0;
+            }
+        }
+
+        var w = ParseWorker(T){
+            .data = data,
+            .delim = delim,
+            .out_buf = out_buf,
+            .nrows = nrows,
+            .file_ncols = file_ncols,
+            .out_ncols = out_ncols,
+            .col_major = col_major,
+            .sel_cols = sel_cols,
+            .n_sel = n_sel,
+            .start_row = 0,
+            .end_row = nrows,
+        };
+        w.run();
+        return w.rc;
+    }
+
+    var ctx = ReadCtx(T){
+        .delim = delim,
+        .skip_header = skip_header,
+        .out_buf = out_buf,
+        .nrows = nrows,
+        .file_ncols = file_ncols,
+        .out_ncols = out_ncols,
+        .col_major = col_major,
+        .sel_cols = sel_cols,
+        .n_sel = n_sel,
+        .end_row = nrows,
+    };
+    const cb = struct {
+        fn call(c: *ReadCtx(T), line: []const u8) i32 {
+            return onReadLineTyped(T, c, line);
+        }
+    }.call;
+    const rc = forEachLineFile(path, &ctx, cb);
+    if (rc != 0) return rc;
+    if (ctx.row != nrows) return -3;
     return 0;
 }
 
@@ -210,17 +618,192 @@ export fn fast_csv_read_f64(
     ncols: i64,
     col_major: i32,
 ) callconv(.c) i32 {
-    if (nrows <= 0 or ncols <= 0) return -3;
-    var ctx = ReadCtx{
-        .delim = delim,
-        .skip_header = has_header != 0,
-        .out_buf = out_buf,
-        .nrows = @intCast(nrows),
-        .ncols = @intCast(ncols),
-        .col_major = col_major != 0,
-    };
-    const rc = forEachLine(path, &ctx, onReadLine);
-    if (rc != 0) return rc;
-    if (ctx.row != ctx.nrows) return -3;
+    return readTypedEx(f64, path, delim, has_header, out_buf, nrows, ncols, col_major, null, 0, 1);
+}
+
+export fn fast_csv_read_f64_ex(
+    path: [*:0]const u8,
+    delim: u8,
+    has_header: i32,
+    out_buf: [*]f64,
+    nrows: i64,
+    file_ncols: i64,
+    col_major: i32,
+    sel_cols: ?[*]const i64,
+    n_sel: i64,
+    threads: i32,
+) callconv(.c) i32 {
+    return readTypedEx(f64, path, delim, has_header, out_buf, nrows, file_ncols, col_major, sel_cols, n_sel, threads);
+}
+
+export fn fast_csv_read_f32_ex(
+    path: [*:0]const u8,
+    delim: u8,
+    has_header: i32,
+    out_buf: [*]f32,
+    nrows: i64,
+    file_ncols: i64,
+    col_major: i32,
+    sel_cols: ?[*]const i64,
+    n_sel: i64,
+    threads: i32,
+) callconv(.c) i32 {
+    return readTypedEx(f32, path, delim, has_header, out_buf, nrows, file_ncols, col_major, sel_cols, n_sel, threads);
+}
+
+export fn fast_csv_read_i64_ex(
+    path: [*:0]const u8,
+    delim: u8,
+    has_header: i32,
+    out_buf: [*]i64,
+    nrows: i64,
+    file_ncols: i64,
+    col_major: i32,
+    sel_cols: ?[*]const i64,
+    n_sel: i64,
+    threads: i32,
+) callconv(.c) i32 {
+    return readTypedEx(i64, path, delim, has_header, out_buf, nrows, file_ncols, col_major, sel_cols, n_sel, threads);
+}
+
+const BufWriter = struct {
+    fp: *FILE,
+    buf: [WRITE_BUF_SIZE]u8 = undefined,
+    len: usize = 0,
+
+    fn flush(self: *BufWriter) i32 {
+        if (self.len == 0) return 0;
+        const written = fwrite(&self.buf, 1, self.len, self.fp);
+        if (written != self.len) return -1;
+        self.len = 0;
+        return 0;
+    }
+
+    fn writeBytes(self: *BufWriter, bytes: []const u8) i32 {
+        if (bytes.len > self.buf.len - self.len) {
+            const rc = self.flush();
+            if (rc != 0) return rc;
+            if (bytes.len >= self.buf.len) {
+                const written = fwrite(bytes.ptr, 1, bytes.len, self.fp);
+                return if (written == bytes.len) 0 else -1;
+            }
+        }
+        @memcpy(self.buf[self.len .. self.len + bytes.len], bytes);
+        self.len += bytes.len;
+        return 0;
+    }
+
+    fn writeByte(self: *BufWriter, b: u8) i32 {
+        if (self.len == self.buf.len) {
+            const rc = self.flush();
+            if (rc != 0) return rc;
+        }
+        self.buf[self.len] = b;
+        self.len += 1;
+        return 0;
+    }
+};
+
+fn formatValue(comptime T: type, val: T, tmp: []u8) []const u8 {
+    if (T == f64 or T == f32) {
+        if (std.math.isNan(val)) return "NaN";
+        if (std.math.isInf(val)) return if (val < 0) "-Inf" else "Inf";
+        return std.fmt.bufPrint(tmp, "{d}", .{val}) catch "NaN";
+    } else if (T == i64) {
+        return std.fmt.bufPrint(tmp, "{d}", .{val}) catch "0";
+    } else {
+        @compileError("unsupported CSV write type");
+    }
+}
+
+fn writeTyped(
+    comptime T: type,
+    path: [*:0]const u8,
+    delim: u8,
+    header_line: ?[*:0]const u8,
+    buf: [*]const T,
+    nrows_i: i64,
+    ncols_i: i64,
+    col_major_i: i32,
+) i32 {
+    if (nrows_i < 0 or ncols_i <= 0) return -3;
+    const fp = fopen(path, "wb") orelse return -1;
+    var writer = BufWriter{ .fp = fp };
+
+    if (header_line) |hdr_ptr| {
+        const hdr = std.mem.span(hdr_ptr);
+        if (writer.writeBytes(hdr) != 0 or writer.writeByte('\n') != 0) {
+            _ = fclose(fp);
+            return -1;
+        }
+    }
+
+    const nrows: usize = @intCast(nrows_i);
+    const ncols: usize = @intCast(ncols_i);
+    const col_major = col_major_i != 0;
+    var tmp: [64]u8 = undefined;
+
+    var r: usize = 0;
+    while (r < nrows) : (r += 1) {
+        var c: usize = 0;
+        while (c < ncols) : (c += 1) {
+            if (c > 0 and writer.writeByte(delim) != 0) {
+                _ = fclose(fp);
+                return -1;
+            }
+            const idx = if (col_major) c * nrows + r else r * ncols + c;
+            const s = formatValue(T, buf[idx], &tmp);
+            if (writer.writeBytes(s) != 0) {
+                _ = fclose(fp);
+                return -1;
+            }
+        }
+        if (writer.writeByte('\n') != 0) {
+            _ = fclose(fp);
+            return -1;
+        }
+    }
+
+    if (writer.flush() != 0 or ferror(fp) != 0) {
+        _ = fclose(fp);
+        return -1;
+    }
+    if (fclose(fp) != 0) return -1;
     return 0;
+}
+
+export fn fast_csv_write_f64(
+    path: [*:0]const u8,
+    delim: u8,
+    header_line: ?[*:0]const u8,
+    buf: [*]const f64,
+    nrows: i64,
+    ncols: i64,
+    col_major: i32,
+) callconv(.c) i32 {
+    return writeTyped(f64, path, delim, header_line, buf, nrows, ncols, col_major);
+}
+
+export fn fast_csv_write_f32(
+    path: [*:0]const u8,
+    delim: u8,
+    header_line: ?[*:0]const u8,
+    buf: [*]const f32,
+    nrows: i64,
+    ncols: i64,
+    col_major: i32,
+) callconv(.c) i32 {
+    return writeTyped(f32, path, delim, header_line, buf, nrows, ncols, col_major);
+}
+
+export fn fast_csv_write_i64(
+    path: [*:0]const u8,
+    delim: u8,
+    header_line: ?[*:0]const u8,
+    buf: [*]const i64,
+    nrows: i64,
+    ncols: i64,
+    col_major: i32,
+) callconv(.c) i32 {
+    return writeTyped(i64, path, delim, header_line, buf, nrows, ncols, col_major);
 }

@@ -1,16 +1,19 @@
 """
     FastCSV
 
-Zero-dependency streaming numeric CSV loader for Julia, backed by a compact
-native Zig shared library (`native/fast_csv.zig`).
+Zero-dependency, SIMD-accelerated streaming numeric CSV loader and writer for
+Julia, backed by a compact native Zig shared library (`native/fast_csv.zig`).
 
-`FastCSV` reads delimited numeric files directly into a pre-allocated,
-column-major `Matrix{Float64}` without loading `CSV.jl` or `DataFrames.jl`,
-keeping both time-to-first-read and GC allocation overhead minimal.
+`FastCSV` uses `@Vector(16, u8)` byte scanning, zero-copy POSIX `mmap` with
+optional multithreaded chunk parsing, and ISO C89 `FILE` fallback (including
+Windows) to read delimited numeric files directly into pre-allocated,
+column-major `Matrix{Float64}`, `Matrix{Float32}`, or `Matrix{Int64}` arrays
+without loading `CSV.jl` or `DataFrames.jl`.
 
 # Exports
 - [`read_matrix`](@ref)
 - [`read_columns`](@ref)
+- [`write_matrix`](@ref)
 - [`csv_shape`](@ref)
 - [`FastCSVError`](@ref)
 - [`library_path`](@ref)
@@ -24,23 +27,31 @@ using Libdl
 export FastCSVError,
     read_matrix,
     read_columns,
+    write_matrix,
     csv_shape,
     library_path,
     is_built,
     build!
 
+const SupportedValue = Union{Float64,Float32,Int64}
+
 const _HANDLE = Ref{Ptr{Cvoid}}(C_NULL)
 const _LOADED_PATH = Ref{String}("")
 const _SHAPE_FN = Ref{Ptr{Cvoid}}(C_NULL)
-const _READ_FN = Ref{Ptr{Cvoid}}(C_NULL)
+const _READ_F64_EX = Ref{Ptr{Cvoid}}(C_NULL)
+const _READ_F32_EX = Ref{Ptr{Cvoid}}(C_NULL)
+const _READ_I64_EX = Ref{Ptr{Cvoid}}(C_NULL)
+const _WRITE_F64 = Ref{Ptr{Cvoid}}(C_NULL)
+const _WRITE_F32 = Ref{Ptr{Cvoid}}(C_NULL)
+const _WRITE_I64 = Ref{Ptr{Cvoid}}(C_NULL)
 
 const _UTF8_BOM = UInt8[0xEF, 0xBB, 0xBF]
 
 """
     FastCSVError(code, path, message) <: Exception
 
-Exception thrown when the native Zig CSV parser encounters an I/O, formatting,
-or shape error.
+Exception thrown when the native Zig CSV parser or writer encounters an I/O,
+formatting, numeric conversion, or shape error.
 
 # Fields
 - `code::Int32`: Status code returned by the C ABI (`-1` to `-5`).
@@ -98,7 +109,12 @@ function _reset_handle!()
         _HANDLE[] = C_NULL
         _LOADED_PATH[] = ""
         _SHAPE_FN[] = C_NULL
-        _READ_FN[] = C_NULL
+        _READ_F64_EX[] = C_NULL
+        _READ_F32_EX[] = C_NULL
+        _READ_I64_EX[] = C_NULL
+        _WRITE_F64[] = C_NULL
+        _WRITE_F32[] = C_NULL
+        _WRITE_I64[] = C_NULL
     end
     return nothing
 end
@@ -136,7 +152,12 @@ function _ensure_loaded()
     _HANDLE[] = h
     _LOADED_PATH[] = path
     _SHAPE_FN[] = Libdl.dlsym(h, :fast_csv_shape)
-    _READ_FN[] = Libdl.dlsym(h, :fast_csv_read_f64)
+    _READ_F64_EX[] = Libdl.dlsym(h, :fast_csv_read_f64_ex)
+    _READ_F32_EX[] = Libdl.dlsym(h, :fast_csv_read_f32_ex)
+    _READ_I64_EX[] = Libdl.dlsym(h, :fast_csv_read_i64_ex)
+    _WRITE_F64[] = Libdl.dlsym(h, :fast_csv_write_f64)
+    _WRITE_F32[] = Libdl.dlsym(h, :fast_csv_write_f32)
+    _WRITE_I64[] = Libdl.dlsym(h, :fast_csv_write_i64)
     return nothing
 end
 
@@ -148,13 +169,13 @@ end
 function _check_rc(rc::Int32, path::String)
     rc == 0 && return nothing
     msg = if rc == -1
-        "failed to open or read file"
+        "failed to open, read, or write file"
     elseif rc == -2
         "empty CSV file or no numeric data rows"
     elseif rc == -3
-        "ragged row or shape mismatch"
+        "ragged row, invalid column index, or shape mismatch"
     elseif rc == -4
-        "failed to parse numeric field as Float64"
+        "failed to parse numeric field as requested type"
     elseif rc == -5
         "line exceeds 64 KiB streaming buffer"
     else
@@ -171,13 +192,40 @@ function _strip_bom(line::AbstractString)::String
     return String(line)
 end
 
-function _unquote_field(s::AbstractString)::String
-    trimmed = strip(s)
-    if length(trimmed) >= 2 && startswith(trimmed, '"') && endswith(trimmed, '"')
-        inner = SubString(trimmed, nextind(trimmed, firstindex(trimmed)), prevind(trimmed, lastindex(trimmed)))
-        return replace(String(inner), "\"\"" => "\"")
+function _quote_header_field(name::AbstractString, delim::Char)::String
+    s = String(name)
+    if occursin(delim, s) || occursin('"', s) || occursin('\n', s) || occursin('\r', s)
+        return "\"" * replace(s, "\"" => "\"\"") * "\""
     end
-    return String(trimmed)
+    return s
+end
+
+function _split_header_line(line::AbstractString, delim::Char)::Vector{String}
+    fields = String[]
+    buf = IOBuffer()
+    in_quotes = false
+    idx = firstindex(line)
+    last_idx = lastindex(line)
+    while idx <= last_idx
+        ch = line[idx]
+        next_idx = nextind(line, idx)
+        if ch == '"'
+            if in_quotes && next_idx <= last_idx && line[next_idx] == '"'
+                write(buf, '"')
+                idx = nextind(line, next_idx)
+                continue
+            else
+                in_quotes = !in_quotes
+            end
+        elseif !in_quotes && ch == delim
+            push!(fields, String(strip(String(take!(buf)))))
+        else
+            write(buf, ch)
+        end
+        idx = next_idx
+    end
+    push!(fields, String(strip(String(take!(buf)))))
+    return fields
 end
 
 function _read_header(path::String, delim::Char, has_header::Bool, ncols::Int)::Vector{String}
@@ -189,11 +237,68 @@ function _read_header(path::String, delim::Char, has_header::Bool, ncols::Int)::
             first_line = false
             clean = rstrip(clean, '\r')
             isempty(strip(clean)) && continue
-            return [_unquote_field(part) for part in split(clean, delim)]
+            return _split_header_line(clean, delim)
         end
         return ["col$i" for i in 1:ncols]
     end
     return names
+end
+
+function _resolve_cols(cols, all_names::Vector{String}, file_ncols::Int, has_header::Bool)
+    if cols === nothing
+        return Int64[], all_names
+    elseif cols isa AbstractVector{<:Integer}
+        isempty(cols) && throw(ArgumentError("FastCSV: `cols` must not be empty"))
+        sel = Vector{Int64}(undef, length(cols))
+        out_names = Vector{String}(undef, length(cols))
+        for (j, c) in enumerate(cols)
+            ci = Int(c)
+            (1 <= ci <= file_ncols) || throw(
+                ArgumentError("FastCSV: column index $ci out of range 1:$file_ncols")
+            )
+            sel[j] = Int64(ci - 1)
+            out_names[j] = all_names[ci]
+        end
+        return sel, out_names
+    elseif cols isa AbstractVector{<:AbstractString}
+        has_header || throw(ArgumentError("FastCSV: selecting columns by name requires `header=true`"))
+        isempty(cols) && throw(ArgumentError("FastCSV: `cols` must not be empty"))
+        name_to_idx = Dict{String,Int}(name => i for (i, name) in enumerate(all_names))
+        sel = Vector{Int64}(undef, length(cols))
+        out_names = Vector{String}(undef, length(cols))
+        for (j, raw_name) in enumerate(cols)
+            name = String(raw_name)
+            idx = get(name_to_idx, name, 0)
+            idx == 0 && throw(
+                ArgumentError("FastCSV: column name $(repr(name)) not found in header $all_names")
+            )
+            sel[j] = Int64(idx - 1)
+            out_names[j] = name
+        end
+        return sel, out_names
+    else
+        throw(ArgumentError("FastCSV: `cols` must be `nothing`, integer indices, or column names"))
+    end
+end
+
+function _read_fn_ptr(::Type{Float64})::Ptr{Cvoid}
+    return _READ_F64_EX[]
+end
+function _read_fn_ptr(::Type{Float32})::Ptr{Cvoid}
+    return _READ_F32_EX[]
+end
+function _read_fn_ptr(::Type{Int64})::Ptr{Cvoid}
+    return _READ_I64_EX[]
+end
+
+function _write_fn_ptr(::Type{Float64})::Ptr{Cvoid}
+    return _WRITE_F64[]
+end
+function _write_fn_ptr(::Type{Float32})::Ptr{Cvoid}
+    return _WRITE_F32[]
+end
+function _write_fn_ptr(::Type{Int64})::Ptr{Cvoid}
+    return _WRITE_I64[]
 end
 
 """
@@ -233,77 +338,100 @@ function csv_shape(path::AbstractString; delim::Char=',', header::Bool=true)::Tu
 end
 
 """
-    read_matrix(path; delim=',', header=true) -> (Matrix{Float64}, Vector{String})
+    read_matrix(path; delim=',', header=true, T=Float64, cols=nothing, threads=1) -> (Matrix{T}, Vector{String})
 
-Stream a delimited numeric CSV file directly into a column-major
-`Matrix{Float64}` via the native Zig parser.
+Stream a delimited numeric CSV file directly into a column-major `Matrix{T}`
+via the native Zig SIMD parser.
 
-Blank lines and an optional leading UTF-8 BOM are ignored. Empty tokens and
-`NA`, `NaN`, or `nan` are decoded as `NaN`. When `header=false`, generated
-column names `["col1", ..., "colN"]` are returned.
+Blank lines and an optional leading UTF-8 BOM are ignored. For floating-point
+types (`Float64`, `Float32`), empty tokens and `NA`, `NaN`, or `nan` are
+decoded as `NaN`. For `Int64`, every selected field must parse as a base-10
+integer. When `header=false`, generated column names `["col1", ..., "colN"]`
+are returned.
 
 # Arguments
 - `path::AbstractString`: Path to the CSV file.
 - `delim::Char=','`: Single-byte ASCII field delimiter.
 - `header::Bool=true`: Whether the first non-blank line holds column names.
+- `T::Type=Float64`: Element type (`Float64`, `Float32`, or `Int64`).
+- `cols=nothing`: Optional 1-based column indices or header names to load
+  (supports subsets, reordering, and repeated columns). Unselected columns are
+  skipped without numeric parsing.
+- `threads::Integer=1`: Number of parser threads on POSIX `mmap` files larger
+  than 256 KiB (clamped to `1:8` in native code).
 
 # Throws
-- `ArgumentError` if `delim` is not ASCII.
+- `ArgumentError` on non-ASCII `delim`, invalid `threads`, or invalid `cols`.
 - [`FastCSVError`](@ref) on I/O, empty-file, ragged-row, parse, or buffer errors.
 
 # Examples
 ```julia
 mat, names = read_matrix("measurements.csv")
-mat_tsv, _ = read_matrix("table.tsv"; delim='\\t', header=false)
+mat32, _ = read_matrix("measurements.csv"; T=Float32, cols=[1, 4], threads=2)
+ids, _ = read_matrix("ids.tsv"; delim='\\t', header=false, T=Int64)
 ```
 """
 function read_matrix(
     path::AbstractString;
     delim::Char=',',
     header::Bool=true,
-)::Tuple{Matrix{Float64},Vector{String}}
+    T::Type{V}=Float64,
+    cols=nothing,
+    threads::Integer=1,
+)::Tuple{Matrix{V},Vector{String}} where {V<:SupportedValue}
     d = _validate_delim(delim)
+    threads >= 1 || throw(ArgumentError("FastCSV: `threads` must be >= 1; got $threads"))
     _ensure_loaded()
     p = String(path)
     hh = Int32(header ? 1 : 0)
-    nrows = Ref{Int64}(0)
-    ncols = Ref{Int64}(0)
+    nrows_ref = Ref{Int64}(0)
+    ncols_ref = Ref{Int64}(0)
     rc = ccall(
         _SHAPE_FN[], Int32,
         (Cstring, UInt8, Int32, Ptr{Int64}, Ptr{Int64}),
-        p, d, hh, nrows, ncols,
+        p, d, hh, nrows_ref, ncols_ref,
     )
     _check_rc(rc, p)
 
-    mat = Matrix{Float64}(undef, Int(nrows[]), Int(ncols[]))
-    rc2 = ccall(
-        _READ_FN[], Int32,
-        (Cstring, UInt8, Int32, Ptr{Float64}, Int64, Int64, Int32),
-        p, d, hh, mat, nrows[], ncols[], Int32(1),
+    nrows = Int(nrows_ref[])
+    file_ncols = Int(ncols_ref[])
+    all_names = _read_header(p, delim, header, file_ncols)
+    sel, out_names = _resolve_cols(cols, all_names, file_ncols, header)
+    out_ncols = isempty(sel) ? file_ncols : length(sel)
+
+    mat = Matrix{V}(undef, nrows, out_ncols)
+    fn = _read_fn_ptr(V)
+    rc2 = GC.@preserve sel ccall(
+        fn, Int32,
+        (Cstring, UInt8, Int32, Ptr{V}, Int64, Int64, Int32, Ptr{Int64}, Int64, Int32),
+        p, d, hh, mat, Int64(nrows), Int64(file_ncols), Int32(1),
+        isempty(sel) ? Ptr{Int64}(C_NULL) : pointer(sel), Int64(length(sel)), Int32(min(Int(threads), 8)),
     )
     _check_rc(rc2, p)
-    names = _read_header(p, delim, header, Int(ncols[]))
-    return mat, names
+    return mat, out_names
 end
 
 """
-    read_columns(path; delim=',', header=true) -> Dict{String, Vector{Float64}}
+    read_columns(path; delim=',', header=true, T=Float64, cols=nothing, threads=1) -> Dict{String, Vector{T}}
 
-Read a delimited numeric CSV file and return a dictionary mapping each column
-name to its `Vector{Float64}` data.
+Read a delimited numeric CSV file and return a dictionary mapping each selected
+column name to its `Vector{T}` data.
 
 # Arguments
 - `path::AbstractString`: Path to the CSV file.
 - `delim::Char=','`: Single-byte ASCII field delimiter.
 - `header::Bool=true`: Whether the first non-blank line holds column names.
+- `T::Type=Float64`: Element type (`Float64`, `Float32`, or `Int64`).
+- `cols=nothing`: Optional 1-based column indices or header names to load.
+- `threads::Integer=1`: Number of parser threads on POSIX `mmap` files.
 
 # Throws
-- `ArgumentError` if `delim` is not ASCII.
+- `ArgumentError` on non-ASCII `delim`, invalid `threads`, or invalid `cols`.
 - [`FastCSVError`](@ref) on I/O, empty-file, ragged-row, parse, or buffer errors.
 
 # Examples
 ```julia
-cols = read_columns("measurements.csv")
+cols = read_columns("measurements.csv"; cols=["time", "signal"])
 t = cols["time"]
 ```
 """
@@ -311,9 +439,72 @@ function read_columns(
     path::AbstractString;
     delim::Char=',',
     header::Bool=true,
-)::Dict{String,Vector{Float64}}
-    mat, names = read_matrix(path; delim, header)
-    return Dict{String,Vector{Float64}}(names[j] => mat[:, j] for j in eachindex(names))
+    T::Type{V}=Float64,
+    cols=nothing,
+    threads::Integer=1,
+)::Dict{String,Vector{V}} where {V<:SupportedValue}
+    mat, names = read_matrix(path; delim, header, T, cols, threads)
+    return Dict{String,Vector{V}}(names[j] => mat[:, j] for j in eachindex(names))
+end
+
+"""
+    write_matrix(path, mat; delim=',', header=nothing) -> String
+
+Write a numeric matrix (`Float64`, `Float32`, or `Int64`) to a delimited text
+file using the native Zig 64 KiB buffered writer, returning `String(path)`.
+
+Non-finite floating-point values are written as `NaN`, `Inf`, and `-Inf` so
+they round-trip cleanly through [`read_matrix`](@ref). Non-contiguous matrix
+views or transposes are materialised to a contiguous column-major buffer before
+writing.
+
+# Arguments
+- `path::AbstractString`: Destination file path.
+- `mat::AbstractMatrix{T}`: Matrix with element type `Float64`, `Float32`, or
+  `Int64`.
+- `delim::Char=','`: Single-byte ASCII field delimiter.
+- `header=nothing`: Optional collection of column names matching `size(mat, 2)`.
+  Fields containing `delim`, `"`, `\\n`, or `\\r` are RFC 4180 quoted.
+
+# Throws
+- `ArgumentError` if `delim` is not ASCII or `length(header) != size(mat, 2)`.
+- [`FastCSVError`](@ref) on I/O or shape errors.
+
+# Examples
+```julia
+write_matrix("out.csv", mat; header=["x", "y"])
+write_matrix("out.tsv", mat'; delim='\\t')
+```
+"""
+function write_matrix(
+    path::AbstractString,
+    mat::AbstractMatrix{V};
+    delim::Char=',',
+    header=nothing,
+)::String where {V<:SupportedValue}
+    d = _validate_delim(delim)
+    _ensure_loaded()
+    p = String(path)
+    nrows, ncols = size(mat)
+    header_line = if header === nothing
+        nothing
+    else
+        length(header) == ncols || throw(
+            ArgumentError("FastCSV: header length $(length(header)) does not match matrix columns $ncols")
+        )
+        join((_quote_header_field(string(h), delim) for h in header), delim)
+    end
+    buf = mat isa Matrix{V} ? mat : Matrix{V}(mat)
+    fn = _write_fn_ptr(V)
+    rc = GC.@preserve buf header_line ccall(
+        fn, Int32,
+        (Cstring, UInt8, Ptr{UInt8}, Ptr{V}, Int64, Int64, Int32),
+        p, d,
+        header_line === nothing ? Ptr{UInt8}(C_NULL) : pointer(codeunits(header_line)),
+        buf, Int64(nrows), Int64(ncols), Int32(1),
+    )
+    _check_rc(rc, p)
+    return p
 end
 
 end # module

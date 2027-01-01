@@ -1,7 +1,7 @@
 name = "FastCSV"
 uuid = "f4c9d857-2c5d-423a-8591-2281d8cb1940"
 authors = ["Patrick Moehrke"]
-version = "0.1.0"
+version = "0.2.0"
 
 [deps]
 Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
