@@ -13,7 +13,7 @@ Aqua = "0.8"
 Downloads = "1"
 Libdl = "1"
 ReTestItems = "1"
-SHA = "1"
+SHA = "0.7, 1"
 Test = "1"
 julia = "1.10"
 
