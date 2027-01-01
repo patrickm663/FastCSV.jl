@@ -66,6 +66,98 @@ end
     end
 end
 
+@testitem "Typed reads (Float32, Int64) and column selection" begin
+    mktempdir() do dir
+        p = joinpath(dir, "mixed.csv")
+        write(p, "id,val,bad,flag\n10,1.5,oops,1\n20,-2.25,NA,0\n30,3.75,42,1\n")
+
+        # Select only numeric columns while skipping non-numeric column 3
+        m_f32, n_f32 = read_matrix(p; T=Float32, cols=[4, 2, 2])
+        @test eltype(m_f32) === Float32
+        @test n_f32 == ["flag", "val", "val"]
+        @test m_f32 == Float32[1.0 1.5 1.5; 0.0 -2.25 -2.25; 1.0 3.75 3.75]
+
+        m_i64, n_i64 = read_matrix(p; T=Int64, cols=["flag", "id"])
+        @test eltype(m_i64) === Int64
+        @test n_i64 == ["flag", "id"]
+        @test m_i64 == Int64[1 10; 0 20; 1 30]
+
+        cols_i64 = read_columns(p; T=Int64, cols=["id"])
+        @test cols_i64["id"] == Int64[10, 20, 30]
+
+        # Int64 rejects NA / float tokens with FastCSVError(-4)
+        err_int = try
+            read_matrix(p; T=Int64, cols=[2])
+            nothing
+        catch e
+            e
+        end
+        @test err_int isa FastCSVError
+        @test err_int.code == -4
+
+        @test_throws ArgumentError read_matrix(p; cols=Int[])
+        @test_throws ArgumentError read_matrix(p; cols=[5])
+        @test_throws ArgumentError read_matrix(p; cols=["missing"])
+        @test_throws ArgumentError read_matrix(p; header=false, cols=["id"])
+        @test_throws ArgumentError read_matrix(p; threads=0)
+    end
+end
+
+@testitem "Multithreaded mmap parsing matches single-threaded" begin
+    nrows, ncols = 8_000, 6
+    mktempdir() do dir
+        p = joinpath(dir, "mt.csv")
+        open(p, "w") do io
+            println(io, join(["c$j" for j in 1:ncols], ","))
+            for r in 1:nrows
+                for c in 1:ncols
+                    c > 1 && print(io, ',')
+                    print(io, sin(0.011 * r + 0.29 * c) * 100.0)
+                end
+                println(io)
+                r % 500 == 0 && println(io) # include blank lines across chunk cuts
+            end
+        end
+        @test filesize(p) > 262_144
+
+        m1, names1 = read_matrix(p; threads=1)
+        m2, names2 = read_matrix(p; threads=2)
+        m4, names4 = read_matrix(p; threads=4)
+        @test names1 == names2 == names4
+        @test m1 == m2
+        @test m1 == m4
+    end
+end
+
+@testitem "write_matrix round-trip for Float64, Float32, Int64, and views" begin
+    mktempdir() do dir
+        p64 = joinpath(dir, "out64.csv")
+        mat64 = [1.5 NaN Inf; -Inf 0.0 -2.25e-8]
+        hdr = ["a,b", "c\"d", "e"]
+        @test write_matrix(p64, mat64; header=hdr) == p64
+        got64, names64 = read_matrix(p64)
+        @test names64 == ["a,b", "c\"d", "e"]
+        @test got64[1, 1] == 1.5 && isnan(got64[1, 2]) && got64[1, 3] == Inf
+        @test got64[2, 1] == -Inf && got64[2, 2] == 0.0 && got64[2, 3] == -2.25e-8
+
+        p32 = joinpath(dir, "out32.tsv")
+        mat32 = Float32[1.25 -3.5; 4.0 0.5]
+        write_matrix(p32, mat32'; delim='\t')
+        got32, _ = read_matrix(p32; delim='\t', header=false, T=Float32)
+        @test got32 == Matrix{Float32}(mat32')
+
+        pi64 = joinpath(dir, "outi64.csv")
+        mati64 = Int64[10 20 30; -40 50 60]
+        write_matrix(pi64, @view(mati64[:, 1:2]); delim=';', header=["x", "y"])
+        goti64, ni64 = read_matrix(pi64; delim=';', T=Int64)
+        @test ni64 == ["x", "y"]
+        @test goti64 == mati64[:, 1:2]
+
+        @test_throws ArgumentError write_matrix(p64, mat64; header=["only_one"])
+        @test_throws ArgumentError write_matrix(p64, mat64; delim='€')
+    end
+end
+
 @testitem "Error codes and ArgumentError validation" begin
     mktempdir() do dir
         missing_path = joinpath(dir, "does-not-exist.csv")

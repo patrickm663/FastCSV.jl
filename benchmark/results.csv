@@ -1,3 +1,7 @@
-loader,rows,cols,file_mib,median_ms,alloc_mib,max_abs_diff
-zig_fast_csv,100000,8,14.456,199.114,6.110,0.0e+00
-julia_split_parse,100000,8,14.456,496.021,110.175,0.0e+00
+op,loader,rows,cols,file_mib,median_ms,alloc_mib,max_abs_diff
+read,zig_fast_csv_t1,100000,8,14.456,156.599,6.109,0.0e+00
+read,zig_fast_csv_t2,100000,8,14.456,74.917,6.109,0.0e+00
+read,zig_fast_csv_cols2,100000,2,14.456,53.351,1.531,0.0e+00
+read,julia_split_parse,100000,8,14.456,365.760,110.175,0.0e+00
+write,zig_fast_csv_write,100000,8,14.456,115.526,0.003,0.0e+00
+write,julia_print_loop,100000,8,14.456,483.514,329.591,0.0e+00
