@@ -1,15 +1,19 @@
 name = "FastCSV"
 uuid = "f4c9d857-2c5d-423a-8591-2281d8cb1940"
 authors = ["Patrick Moehrke"]
-version = "0.2.0"
+version = "0.3.0"
 
 [deps]
+Downloads = "f43a241f-c20a-4ad4-852c-f6b1247861c6"
 Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 
 [compat]
 Aqua = "0.8"
+Downloads = "1"
 Libdl = "1"
 ReTestItems = "1"
+SHA = "1"
 Test = "1"
 julia = "1.10"
 

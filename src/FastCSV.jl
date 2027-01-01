@@ -1,37 +1,45 @@
 """
     FastCSV
 
-Zero-dependency, SIMD-accelerated streaming numeric CSV loader and writer for
-Julia, backed by a compact native Zig shared library (`native/fast_csv.zig`).
+Zero-dependency, SIMD-accelerated streaming numeric CSV loader, writer, and
+out-of-core chunk reader for Julia, backed by a compact native Zig shared
+library (`native/fast_csv.zig`).
 
-`FastCSV` uses `@Vector(16, u8)` byte scanning, zero-copy POSIX `mmap` with
-optional multithreaded chunk parsing, and ISO C89 `FILE` fallback (including
-Windows) to read delimited numeric files directly into pre-allocated,
-column-major `Matrix{Float64}`, `Matrix{Float32}`, or `Matrix{Int64}` arrays
-without loading `CSV.jl` or `DataFrames.jl`.
+`FastCSV` uses `@Vector(16, u8)` newline scanning, zero-copy POSIX `mmap` with
+optional multithreaded chunk parsing, 32-row column-major cache tiling, and ISO
+C89 `FILE` fallback (including Windows). It supports `Float64`, `Float32`, and
+`Int64` arrays without loading `CSV.jl` or `DataFrames.jl`.
 
 # Exports
 - [`read_matrix`](@ref)
 - [`read_columns`](@ref)
 - [`write_matrix`](@ref)
+- [`eachchunk`](@ref)
+- [`CSVChunks`](@ref)
 - [`csv_shape`](@ref)
 - [`FastCSVError`](@ref)
 - [`library_path`](@ref)
 - [`is_built`](@ref)
 - [`build!`](@ref)
+- [`download_prebuilt!`](@ref)
 """
 module FastCSV
 
+using Downloads
 using Libdl
+using SHA
 
 export FastCSVError,
+    CSVChunks,
     read_matrix,
     read_columns,
     write_matrix,
+    eachchunk,
     csv_shape,
     library_path,
     is_built,
-    build!
+    build!,
+    download_prebuilt!
 
 const SupportedValue = Union{Float64,Float32,Int64}
 
@@ -44,6 +52,11 @@ const _READ_I64_EX = Ref{Ptr{Cvoid}}(C_NULL)
 const _WRITE_F64 = Ref{Ptr{Cvoid}}(C_NULL)
 const _WRITE_F32 = Ref{Ptr{Cvoid}}(C_NULL)
 const _WRITE_I64 = Ref{Ptr{Cvoid}}(C_NULL)
+const _CHUNK_OPEN = Ref{Ptr{Cvoid}}(C_NULL)
+const _CHUNK_READ_F64 = Ref{Ptr{Cvoid}}(C_NULL)
+const _CHUNK_READ_F32 = Ref{Ptr{Cvoid}}(C_NULL)
+const _CHUNK_READ_I64 = Ref{Ptr{Cvoid}}(C_NULL)
+const _CHUNK_CLOSE = Ref{Ptr{Cvoid}}(C_NULL)
 
 const _UTF8_BOM = UInt8[0xEF, 0xBB, 0xBF]
 
@@ -70,6 +83,44 @@ end
 
 function _bundled_library_path()::String
     return normpath(joinpath(@__DIR__, "..", "deps", "usr", "lib", "libfast_csv.$(Libdl.dlext)"))
+end
+
+function _read_pkg_version()::String
+    text = read(normpath(joinpath(@__DIR__, "..", "Project.toml")), String)
+    m = match(r"^version\s*=\s*\"([^\"]+)\""m, text)
+    m === nothing && error("FastCSV: could not read version from Project.toml")
+    return m.captures[1]
+end
+
+function _prebuilt_asset_name()::String
+    arch = Sys.ARCH
+    if Sys.islinux()
+        arch === :x86_64 && return "libfast_csv-x86_64-linux-gnu.so"
+        arch === :aarch64 && return "libfast_csv-aarch64-linux-gnu.so"
+    elseif Sys.isapple()
+        arch === :aarch64 && return "libfast_csv-aarch64-apple-darwin.dylib"
+        arch === :x86_64 && return "libfast_csv-x86_64-apple-darwin.dylib"
+    elseif Sys.iswindows()
+        arch === :x86_64 && return "libfast_csv-x86_64-w64-mingw32.dll"
+    end
+    error("FastCSV: no prebuilt release binary for $(arch) / $(Sys.KERNEL); install Zig (0.15+) and build from source.")
+end
+
+function _verify_sha256(file_path::String, sums_path::String, asset::String)
+    expected = ""
+    for line in eachline(sums_path)
+        parts = split(strip(line))
+        length(parts) >= 2 || continue
+        name = basename(lstrip(parts[2], '*'))
+        if name == asset
+            expected = lowercase(parts[1])
+            break
+        end
+    end
+    isempty(expected) && error("FastCSV: checksum entry for $asset not found in SHA256SUMS.txt")
+    actual = bytes2hex(open(SHA.sha256, file_path))
+    actual == expected || error("FastCSV: SHA-256 mismatch for $asset (expected $expected, got $actual)")
+    return nothing
 end
 
 """
@@ -115,25 +166,84 @@ function _reset_handle!()
         _WRITE_F64[] = C_NULL
         _WRITE_F32[] = C_NULL
         _WRITE_I64[] = C_NULL
+        _CHUNK_OPEN[] = C_NULL
+        _CHUNK_READ_F64[] = C_NULL
+        _CHUNK_READ_F32[] = C_NULL
+        _CHUNK_READ_I64[] = C_NULL
+        _CHUNK_CLOSE[] = C_NULL
     end
     return nothing
 end
 
 """
-    build!(; force=false) -> String
+    download_prebuilt!(; version, repo, dest, base_url=nothing) -> String
 
-Build the native Zig shared library via `deps/build.jl` when it is missing or
-when `force=true`, reload state safely, and return [`library_path`](@ref).
+Download the prebuilt, Zig cross-compiled shared library matching the current
+platform from GitHub Releases (or `base_url`), verify its SHA-256 checksum
+against `SHA256SUMS.txt`, install it atomically to `dest`, and return `dest`.
+
+# Arguments
+- `version::AbstractString`: Release version tag without leading `v`
+  (defaults to the version in `Project.toml`).
+- `repo::AbstractString="patrickm663/FastCSV.jl"`: GitHub repository slug.
+- `dest::AbstractString`: Target library path (defaults to the package-local
+  `deps/usr/lib/libfast_csv.<dlext>` path).
+- `base_url::Union{Nothing,AbstractString}=nothing`: Optional base URL override
+  (supports `file://` URLs for offline mirrors and testing).
+"""
+function download_prebuilt!(;
+    version::AbstractString=_read_pkg_version(),
+    repo::AbstractString="patrickm663/FastCSV.jl",
+    dest::AbstractString=_bundled_library_path(),
+    base_url::Union{Nothing,AbstractString}=nothing,
+)::String
+    asset = _prebuilt_asset_name()
+    root_url = base_url === nothing ? "https://github.com/$repo/releases/download/v$version" : String(base_url)
+    dest_str = String(dest)
+    mkpath(dirname(dest_str))
+    mktempdir() do dir
+        tmp_lib = joinpath(dir, asset)
+        tmp_sums = joinpath(dir, "SHA256SUMS.txt")
+        Downloads.download("$root_url/$asset", tmp_lib)
+        Downloads.download("$root_url/SHA256SUMS.txt", tmp_sums)
+        _verify_sha256(tmp_lib, tmp_sums, asset)
+        tmp_out = string(dest_str, ".tmp.", getpid())
+        try
+            cp(tmp_lib, tmp_out; force=true)
+            chmod(tmp_out, 0o755)
+            mv(tmp_out, dest_str; force=true)
+        catch
+            isfile(tmp_out) && rm(tmp_out; force=true)
+            rethrow()
+        end
+    end
+    _reset_handle!()
+    return dest_str
+end
+
+"""
+    build!(; force=false, from_source=false) -> String
+
+Build or fetch the native Zig shared library via `deps/build.jl` when it is
+missing or when `force=true`, reload state safely, and return
+[`library_path`](@ref).
+
+When `from_source=true`, `deps/build.jl` requires a local `zig` compiler and
+ignores prebuilt release binaries.
 
 # Throws
-- `ErrorException` if the `zig` compiler cannot be found or compilation fails.
+- `ErrorException` if neither local `zig` nor a matching prebuilt release can
+  be obtained.
 """
-function build!(; force::Bool=false)::String
+function build!(; force::Bool=false, from_source::Bool=false)::String
     _reset_handle!()
     if force || !is_built()
         build_script = normpath(joinpath(@__DIR__, "..", "deps", "build.jl"))
-        include_module = Module(:FastCSVBuild)
-        Base.include(include_module, build_script)
+        env_updates = from_source ? Pair{String,String}["FASTCSV_BUILD_FROM_SOURCE" => "1"] : Pair{String,String}[]
+        withenv(env_updates...) do
+            include_module = Module(:FastCSVBuild)
+            Base.include(include_module, build_script)
+        end
     end
     return library_path()
 end
@@ -146,7 +256,7 @@ function _ensure_loaded()
     _reset_handle!()
     isfile(path) || error(
         "FastCSV native library not found at $path. " *
-        "Run `FastCSV.build!()` or `Pkg.build(\"FastCSV\")` with Zig installed."
+        "Run `FastCSV.build!()` or `Pkg.build(\"FastCSV\")`."
     )
     h = Libdl.dlopen(path)
     _HANDLE[] = h
@@ -158,6 +268,11 @@ function _ensure_loaded()
     _WRITE_F64[] = Libdl.dlsym(h, :fast_csv_write_f64)
     _WRITE_F32[] = Libdl.dlsym(h, :fast_csv_write_f32)
     _WRITE_I64[] = Libdl.dlsym(h, :fast_csv_write_i64)
+    _CHUNK_OPEN[] = Libdl.dlsym(h, :fast_csv_chunk_open)
+    _CHUNK_READ_F64[] = Libdl.dlsym(h, :fast_csv_chunk_read_f64)
+    _CHUNK_READ_F32[] = Libdl.dlsym(h, :fast_csv_chunk_read_f32)
+    _CHUNK_READ_I64[] = Libdl.dlsym(h, :fast_csv_chunk_read_i64)
+    _CHUNK_CLOSE[] = Libdl.dlsym(h, :fast_csv_chunk_close)
     return nothing
 end
 
@@ -281,25 +396,17 @@ function _resolve_cols(cols, all_names::Vector{String}, file_ncols::Int, has_hea
     end
 end
 
-function _read_fn_ptr(::Type{Float64})::Ptr{Cvoid}
-    return _READ_F64_EX[]
-end
-function _read_fn_ptr(::Type{Float32})::Ptr{Cvoid}
-    return _READ_F32_EX[]
-end
-function _read_fn_ptr(::Type{Int64})::Ptr{Cvoid}
-    return _READ_I64_EX[]
-end
+_read_fn_ptr(::Type{Float64})::Ptr{Cvoid} = _READ_F64_EX[]
+_read_fn_ptr(::Type{Float32})::Ptr{Cvoid} = _READ_F32_EX[]
+_read_fn_ptr(::Type{Int64})::Ptr{Cvoid} = _READ_I64_EX[]
 
-function _write_fn_ptr(::Type{Float64})::Ptr{Cvoid}
-    return _WRITE_F64[]
-end
-function _write_fn_ptr(::Type{Float32})::Ptr{Cvoid}
-    return _WRITE_F32[]
-end
-function _write_fn_ptr(::Type{Int64})::Ptr{Cvoid}
-    return _WRITE_I64[]
-end
+_write_fn_ptr(::Type{Float64})::Ptr{Cvoid} = _WRITE_F64[]
+_write_fn_ptr(::Type{Float32})::Ptr{Cvoid} = _WRITE_F32[]
+_write_fn_ptr(::Type{Int64})::Ptr{Cvoid} = _WRITE_I64[]
+
+_chunk_read_fn_ptr(::Type{Float64})::Ptr{Cvoid} = _CHUNK_READ_F64[]
+_chunk_read_fn_ptr(::Type{Float32})::Ptr{Cvoid} = _CHUNK_READ_F32[]
+_chunk_read_fn_ptr(::Type{Int64})::Ptr{Cvoid} = _CHUNK_READ_I64[]
 
 """
     csv_shape(path; delim=',', header=true) -> (nrows, ncols)
@@ -445,6 +552,140 @@ function read_columns(
 )::Dict{String,Vector{V}} where {V<:SupportedValue}
     mat, names = read_matrix(path; delim, header, T, cols, threads)
     return Dict{String,Vector{V}}(names[j] => mat[:, j] for j in eachindex(names))
+end
+
+"""
+    CSVChunks{V}
+
+Streaming out-of-core iterator returned by [`eachchunk`](@ref), yielding
+`(chunk::Matrix{V}, names::Vector{String})` tuples of at most `chunk_rows` rows.
+
+Always close via `close(chunks)` or use the `eachchunk(path) do chunks ... end`
+do-block form so the underlying file descriptor is released deterministically.
+"""
+mutable struct CSVChunks{V<:SupportedValue}
+    handle::Ptr{Cvoid}
+    path::String
+    names::Vector{String}
+    sel::Vector{Int64}
+    chunk_rows::Int
+    out_ncols::Int
+    closed::Bool
+end
+
+Base.IteratorSize(::Type{<:CSVChunks}) = Base.SizeUnknown()
+Base.eltype(::Type{CSVChunks{V}}) where {V} = Tuple{Matrix{V},Vector{String}}
+
+function Base.close(ch::CSVChunks)
+    if !ch.closed && ch.handle != C_NULL
+        ccall(_CHUNK_CLOSE[], Cvoid, (Ptr{Cvoid},), ch.handle)
+        ch.handle = C_NULL
+        ch.closed = true
+    end
+    return nothing
+end
+
+function Base.iterate(ch::CSVChunks{V}, state=nothing) where {V<:SupportedValue}
+    ch.closed && return nothing
+    buf = Matrix{V}(undef, ch.chunk_rows, ch.out_ncols)
+    rows_ref = Ref{Int64}(0)
+    fn = _chunk_read_fn_ptr(V)
+    sel = ch.sel
+    rc = GC.@preserve sel ccall(
+        fn, Int32,
+        (Ptr{Cvoid}, Ptr{V}, Int64, Int32, Ptr{Int64}, Int64, Ptr{Int64}),
+        ch.handle, buf, Int64(ch.chunk_rows), Int32(1),
+        isempty(sel) ? Ptr{Int64}(C_NULL) : pointer(sel), Int64(length(sel)), rows_ref,
+    )
+    if rc != 0
+        close(ch)
+        _check_rc(rc, ch.path)
+    end
+    n = Int(rows_ref[])
+    if n == 0
+        close(ch)
+        return nothing
+    end
+    chunk = n == ch.chunk_rows ? buf : buf[1:n, :]
+    return ((chunk, ch.names), nothing)
+end
+
+"""
+    eachchunk(path; chunk_rows=50_000, delim=',', header=true, T=Float64, cols=nothing) -> CSVChunks{T}
+    eachchunk(f, path; chunk_rows=50_000, delim=',', header=true, T=Float64, cols=nothing)
+
+Stream a large numeric CSV file out-of-core in fixed-size column-major batches
+without mapping or allocating the whole file at once.
+
+Each iteration yields `(mat::Matrix{T}, names::Vector{String})` containing up
+to `chunk_rows` rows (the final chunk is sliced to the actual remaining row
+count). Prefer the do-block form `eachchunk(path; ...) do chunks ... end` to
+ensure the underlying file handle is closed even on early exits or errors.
+
+# Arguments
+- `path::AbstractString`: Path to the CSV file.
+- `chunk_rows::Integer=50_000`: Maximum rows per yielded matrix batch.
+- `delim::Char=','`: Single-byte ASCII field delimiter.
+- `header::Bool=true`: Whether the first non-blank line holds column names.
+- `T::Type=Float64`: Element type (`Float64`, `Float32`, or `Int64`).
+- `cols=nothing`: Optional 1-based column indices or header names to load.
+
+# Examples
+```julia
+total = eachchunk("big.csv"; chunk_rows=10_000) do chunks
+    acc = 0.0
+    for (batch, _) in chunks
+        acc += sum(batch)
+    end
+    acc
+end
+```
+"""
+function eachchunk(
+    path::AbstractString;
+    chunk_rows::Integer=50_000,
+    delim::Char=',',
+    header::Bool=true,
+    T::Type{V}=Float64,
+    cols=nothing,
+)::CSVChunks{V} where {V<:SupportedValue}
+    d = _validate_delim(delim)
+    chunk_rows >= 1 || throw(ArgumentError("FastCSV: `chunk_rows` must be >= 1; got $chunk_rows"))
+    _ensure_loaded()
+    p = String(path)
+    hh = Int32(header ? 1 : 0)
+    file_ncols_ref = Ref{Int64}(0)
+    rc_ref = Ref{Int32}(0)
+    handle = ccall(
+        _CHUNK_OPEN[], Ptr{Cvoid},
+        (Cstring, UInt8, Int32, Ptr{Int64}, Ptr{Int32}),
+        p, d, hh, file_ncols_ref, rc_ref,
+    )
+    if handle == C_NULL
+        _check_rc(rc_ref[], p)
+        throw(FastCSVError(Int32(-1), p, "failed to open chunk reader"))
+    end
+    file_ncols = Int(file_ncols_ref[])
+    sel, out_names = try
+        all_names = _read_header(p, delim, header, file_ncols)
+        _resolve_cols(cols, all_names, file_ncols, header)
+    catch
+        ccall(_CHUNK_CLOSE[], Cvoid, (Ptr{Cvoid},), handle)
+        rethrow()
+    end
+    out_ncols = isempty(sel) ? file_ncols : length(sel)
+    ch = CSVChunks{V}(handle, p, out_names, sel, Int(chunk_rows), out_ncols, false)
+    finalizer(close, ch)
+    return ch
+end
+
+function eachchunk(f::Function, path::AbstractString; kwargs...)
+    ch = eachchunk(path; kwargs...)
+    try
+        return f(ch)
+    finally
+        close(ch)
+    end
 end
 
 """

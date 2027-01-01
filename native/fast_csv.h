@@ -104,6 +104,48 @@ int32_t fast_csv_write_i64(
     int32_t col_major
 );
 
+/* Out-of-core chunked streaming reader API */
+
+void *fast_csv_chunk_open(
+    const char *path,
+    uint8_t delim,
+    int32_t has_header,
+    int64_t *out_file_ncols,
+    int32_t *out_rc
+);
+
+int32_t fast_csv_chunk_read_f64(
+    void *handle,
+    double *out_buf,
+    int64_t max_rows,
+    int32_t col_major,
+    const int64_t *sel_cols,
+    int64_t n_sel,
+    int64_t *out_rows_read
+);
+
+int32_t fast_csv_chunk_read_f32(
+    void *handle,
+    float *out_buf,
+    int64_t max_rows,
+    int32_t col_major,
+    const int64_t *sel_cols,
+    int64_t n_sel,
+    int64_t *out_rows_read
+);
+
+int32_t fast_csv_chunk_read_i64(
+    void *handle,
+    int64_t *out_buf,
+    int64_t max_rows,
+    int32_t col_major,
+    const int64_t *sel_cols,
+    int64_t n_sel,
+    int64_t *out_rows_read
+);
+
+void fast_csv_chunk_close(void *handle);
+
 #ifdef __cplusplus
 }
 #endif
