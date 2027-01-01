@@ -1,40 +1,19 @@
 # Internals & C ABI
 
-`FastCSV.jl` separates portable numeric parsing (`native/fast_csv.zig`) from Julia memory ownership and error reporting (`src/FastCSV.jl`).
+`FastCSV.jl` separates portable SIMD numeric parsing and buffered writing (`native/fast_csv.zig`) from Julia memory ownership and error reporting (`src/FastCSV.jl`).
 
-## Two-pass streaming design
+## SIMD scanning, `mmap`, and multithreading
 
-1. **Shape pass (`fast_csv_shape`):** Streams the file in 64 KiB stack chunks, counts non-blank rows and delimiter-separated columns, verifies that every data row matches the expected column count, and skips an optional header row and leading UTF-8 BOM.
-2. **Fill pass (`fast_csv_read_f64`):** Julia allocates a single uninitialised `Matrix{Float64}(undef, nrows, ncols)` and passes its pointer to Zig. Values are parsed token by token and written straight into column-major order (`col * nrows + row`), avoiding intermediate row buffers, strings, or heap allocations inside Zig.
-
-A fixed 64 KiB stack line buffer handles lines that span chunk boundaries. Any line exceeding 65,536 bytes returns status code `-5` cleanly rather than allocating unbounded memory.
+- **Byte scanning:** `findByteSimd` inspects 16 bytes at a time using Zig `@Vector(16, u8)` (lowering to NEON on `aarch64` and SSE2/AVX2 on `x86_64`), with a scalar tail for remaining bytes.
+- **Zero-copy POSIX `mmap`:** On Linux, Termux glibc, and macOS, files are mapped read-only via `open` + `lseek(..., SEEK_END)` + `mmap(PROT_READ, MAP_PRIVATE)`. If `lseek` or `mmap` fails (or on Windows), the library falls back seamlessly to ISO C89 `fopen`/`fread`/`ferror`/`fclose` streaming.
+- **Lock-free chunk parallelism:** When `threads > 1` on a mapped file larger than 256 KiB, the data slice is split strictly on newline boundaries into up to 8 disjoint chunks. A parallel count pass computes exact row offsets; a parallel parse pass then writes directly into disjoint row ranges of the column-major output buffer with zero mutexes and zero heap allocations.
+- **Line buffer limit:** Lines exceeding 65,536 bytes return `-5` consistently on both the `mmap` and `FILE` fallback paths.
 
 ## C ABI contract
 
 The public C header is maintained at `native/fast_csv.h`:
 
-```c
-int32_t fast_csv_shape(
-    const char *path,
-    uint8_t delim,
-    int32_t has_header,
-    int64_t *out_rows,
-    int64_t *out_cols
-);
-
-int32_t fast_csv_read_f64(
-    const char *path,
-    uint8_t delim,
-    int32_t has_header,
-    double *out_buf,
-    int64_t nrows,
-    int64_t ncols,
-    int32_t col_major
-);
-```
-
-Setting `col_major` to `0` writes row-major order (`row * ncols + col`), allowing C, Python, or Rust callers to reuse the same shared library directly.
-
-## Portability notes
-
-The parser uses strictly ISO C89 `FILE`, `fopen(path, "rb")`, `fread`, `ferror`, and `fclose` declarations rather than POSIX `open`/`read`/`close` or platform-specific Zig standard-library filesystem APIs. This keeps the code resilient across Zig minor versions (0.15–0.17+) and portable across Linux, Termux glibc, macOS, and Windows.
+- `fast_csv_shape` — inspect `(nrows, ncols)` with quote-aware header counting.
+- `fast_csv_read_f64` — backwards-compatible v0.1 full-matrix `Float64` reader.
+- `fast_csv_read_f64_ex`, `fast_csv_read_f32_ex`, `fast_csv_read_i64_ex` — extended readers accepting optional 0-based `sel_cols` (`n_sel == 0` reads all columns) and `threads`.
+- `fast_csv_write_f64`, `fast_csv_write_f32`, `fast_csv_write_i64` — 64 KiB buffered streaming writers supporting optional `header_line` and `col_major` flag (`0` for row-major callers from C, Python, or Rust).

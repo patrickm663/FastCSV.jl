@@ -15,11 +15,12 @@ CurrentModule = FastCSV
 FastCSV
 ```
 
-## Reading data
+## Reading and writing data
 
 ```@docs
 read_matrix
 read_columns
+write_matrix
 csv_shape
 ```
 

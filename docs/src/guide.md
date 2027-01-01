@@ -30,7 +30,7 @@ On Termux (`aarch64` Android with glibc), `deps/build.jl` automatically adds `-t
 
 ## Reading numeric tables
 
-[`read_matrix`](@ref) performs a fast shape-counting pass followed by a single exact allocation and streaming fill:
+[`read_matrix`](@ref) performs a SIMD shape-counting pass followed by a single exact allocation and streaming or `mmap`-backed fill:
 
 ```julia
 using FastCSV
@@ -40,36 +40,46 @@ mat_semi, names_semi = read_matrix("eu.csv"; delim = ';')
 mat_raw, default_names = read_matrix("matrix.tsv"; delim = '\t', header = false)
 ```
 
-If you only need dimensions before deciding how to process a file, call [`csv_shape`](@ref) directly:
+### Typed reads, column selection, and multithreading
+
+Pass `T` (`Float64`, `Float32`, or `Int64`), `cols` (1-based indices or header names), and `threads` (`1..8` on POSIX `mmap` files larger than 256 KiB):
 
 ```julia
-nrows, ncols = csv_shape("large.csv")
+f32, _ = read_matrix("wide.csv"; T = Float32, cols = [1, 8], threads = 2)
+ids, _ = read_matrix("wide.csv"; T = Int64, cols = ["id", "flag"])
+cols = read_columns("wide.csv"; cols = ["time", "signal"], threads = 2)
 ```
 
-When named column vectors are more convenient than matrix indexing, [`read_columns`](@ref) returns a `Dict{String, Vector{Float64}}`:
+Unselected columns are skipped without numeric parsing, so files containing non-numeric columns can still be read cleanly when only numeric columns are selected.
+
+## Writing numeric tables
+
+[`write_matrix`](@ref) streams `Float64`, `Float32`, or `Int64` matrices through a 64 KiB native buffer:
 
 ```julia
-cols = read_columns("results.csv")
-t = cols["time"]
+write_matrix("out.csv", mat; header = names)
+write_matrix("transposed.tsv", mat'; delim = '\t')
 ```
+
+Non-finite floating-point values are written as `NaN`, `Inf`, and `-Inf` so they round-trip cleanly through [`read_matrix`](@ref). Header names containing the delimiter, quotes, or line breaks are RFC 4180 quoted automatically. Non-contiguous views and transposes are copied to a contiguous column-major buffer before calling native code.
 
 ## Parsing rules and edge cases
 
 - **Whitespace and line endings:** Both LF (`\n`) and CRLF (`\r\n`) endings are accepted. Leading and trailing spaces or tabs around tokens are stripped, and blank lines are skipped.
 - **UTF-8 BOM:** An optional leading UTF-8 byte order mark (`0xEF 0xBB 0xBF`) on the first line is stripped automatically before column counting and header decoding.
-- **Headers:** When `header=true` (the default), the first non-blank line defines column names. Matching surrounding double quotes (`"..."`) are removed and doubled quotes (`""`) are unescaped. When `header=false`, synthetic names `["col1", ..., "colN"]` are generated.
-- **Missing values:** Empty fields and the tokens `NA`, `NaN`, and `nan` are decoded as IEEE 754 `NaN`.
-- **Scientific notation and infinities:** Signed numbers, exponents (`e`/`E`), `Inf`, and `-Inf` are decoded via `std.fmt.parseFloat(f64, ...)`.
-- **Quoted numeric cells and embedded delimiters:** `FastCSV.jl` intentionally targets unquoted rectangular numeric files so it can stream with zero heap allocation. Use `CSV.jl` when you need general RFC 4180 quoted strings or mixed column types.
+- **Headers:** When `header=true` (the default), the first non-blank line defines column names with quote-aware splitting (embedded delimiters and `""` escapes are handled). When `header=false`, synthetic names `["col1", ..., "colN"]` are generated.
+- **Missing values:** For floating-point types, empty fields and the tokens `NA`, `NaN`, and `nan` are decoded as IEEE 754 `NaN`. For `Int64`, empty or non-integer tokens raise `FastCSVError(-4)`.
+- **Scientific notation and infinities:** Signed numbers, exponents (`e`/`E`), `Inf`, and `-Inf` are decoded via `std.fmt.parseFloat(T, ...)`.
+- **Quoted data cells:** `FastCSV.jl` targets unquoted rectangular numeric data cells so it can scan and parse with zero heap allocation. Use `CSV.jl` for quoted numeric cells or mixed column types.
 
 ## Error handling
 
-Non-ASCII delimiters raise an `ArgumentError` in Julia before entering native code. Parser and I/O errors throw [`FastCSVError`](@ref) with concrete fields `code::Int32`, `path::String`, and `message::String`:
+Non-ASCII delimiters and invalid `cols`, `threads`, or `header` lengths raise `ArgumentError` before entering native code. Parser and I/O errors throw [`FastCSVError`](@ref) with concrete fields `code::Int32`, `path::String`, and `message::String`:
 
 | Code | Meaning |
 |---:|---|
-| `-1` | Failed to open or read file (I/O error) |
+| `-1` | Failed to open, read, or write file (I/O error) |
 | `-2` | Empty file or no numeric data rows |
-| `-3` | Ragged row or shape mismatch |
-| `-4` | Failed to parse numeric field as `Float64` |
+| `-3` | Ragged row, invalid column index, or shape mismatch |
+| `-4` | Failed to parse numeric field as requested type |
 | `-5` | Line exceeded the 64 KiB streaming line buffer |
